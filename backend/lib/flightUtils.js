@@ -16,32 +16,34 @@ const MIN_ALTITUDE_M = 30;               // ~100 ft — keeps final-approach & h
 const MIN_SPEED_MPS = 15;                // ~29 kts — keeps slow climbs/helicopters while excluding parked aircraft
 const MAX_POSITION_AGE_S = 300;          // 5 minutes
 const MAX_BBOX_DEGREES = 80;             // Max span for single OpenSky bbox query
-const OVERVIEW_BBOX_THRESHOLD_DEG = 80;  // Switch to global corridor overview above this span
-const ADSB_LOL_MAX_RADIUS_NM = 250;      // Max point radius supported by api.adsb.lol
-const MAX_ADSB_TILES = 8;                // Hard cap on upstream tile subrequests (well under Cloudflare's 50 limit)
+const OVERVIEW_BBOX_THRESHOLD_DEG = 80;  // Switch to global macro-sector overview above this span
+const ADSB_LOL_MAX_RADIUS_NM = 250;      // Local high-density point radius (nm)
+const ADSB_LOL_MAX_DIST_NM = 2500;       // Max wide-area radius supported by /v2/lat/{lat}/lon/{lon}/dist/{dist}
+const MAX_ADSB_TILES = 2;                // Strict cap (<=2 subrequests) to avoid adsb.lol 429s & Worker connection queueing
 const MAX_RETURNED_FLIGHTS = 1600;       // Cap payload size & Worker CPU time at wide zoom levels
+const EARTH_RADIUS_NM = 3440.065;        // Mean Earth radius in nautical miles
 
 /**
- * Curated global aviation corridor centers (250nm radius each) for wide/world zoom levels.
- * Fixed coordinates maximize Cloudflare Edge Cache hit rates across all users.
+ * Curated wide-area macro sectors (2500nm radius each) for global/hemisphere zoom levels.
+ * Fixed coordinates maximize Cloudflare Edge Cache & isolate cache hit rates across all users
+ * while requiring at most 2 upstream subrequests for the entire visible globe.
+ */
+const GLOBAL_MACRO_SECTORS = [
+    { id: 'emea',     lat:  42.0, lon:   18.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // Europe, UK, Med, North Africa, Middle East
+    { id: 'americas', lat:  34.0, lon:  -92.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // North, Central & northern South America
+    { id: 'apac',     lat:  25.0, lon:  118.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // East Asia, China, Japan, SE Asia, India
+    { id: 'south',    lat: -25.0, lon:  135.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // Australia, New Zealand & Southern Ocean
+    { id: 'latam',    lat: -22.0, lon:  -56.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // South America southern cone & Brazil
+];
+
+/**
+ * Curated global aviation corridor centers (250nm radius each) used for cold-cache prefix search seeding.
  */
 const GLOBAL_AVIATION_HUBS = [
     { id: 'eu-west',   lat: 50.8, lon:   3.5 }, // London / Paris / Amsterdam / Brussels / Frankfurt
-    { id: 'eu-cent',   lat: 47.5, lon:  14.0 }, // Munich / Zurich / Vienna / Milan / Prague
-    { id: 'eu-south',  lat: 40.8, lon:  -1.5 }, // Madrid / Barcelona / Iberia
-    { id: 'eu-east',   lat: 41.2, lon:  28.8 }, // Istanbul / Balkans / Aegean corridor
     { id: 'us-ne',     lat: 40.7, lon: -75.5 }, // New York / Washington / Boston / Toronto
-    { id: 'us-mid',    lat: 39.0, lon: -86.5 }, // Chicago / Atlanta / Midwest corridor
-    { id: 'us-south',  lat: 31.5, lon: -96.5 }, // Dallas / Houston / Texas corridor
-    { id: 'us-west',   lat: 35.8, lon: -119.5 }, // Los Angeles / San Francisco / Las Vegas
     { id: 'me-gulf',   lat: 25.3, lon:  53.0 }, // Dubai / Doha / Abu Dhabi / Riyadh
     { id: 'asia-east', lat: 35.2, lon: 137.0 }, // Tokyo / Osaka / Nagoya
-    { id: 'asia-cn',   lat: 31.2, lon: 120.5 }, // Shanghai / East China corridor
-    { id: 'asia-se',   lat:  3.5, lon: 102.5 }, // Singapore / Kuala Lumpur / Malacca Strait
-    { id: 'asia-in',   lat: 21.5, lon:  76.5 }, // Mumbai / Delhi central India corridor
-    { id: 'au-east',   lat: -33.8, lon: 150.5 }, // Sydney / Melbourne / Brisbane corridor
-    { id: 'sa-east',   lat: -23.0, lon: -45.5 }, // Sao Paulo / Rio de Janeiro
-    { id: 'af-north',  lat: 30.1, lon:  31.2 }, // Cairo / Suez corridor
 ];
 
 /**
@@ -260,53 +262,71 @@ const processFlightStates = (rawStates, now = Math.floor(Date.now() / 1000)) => 
 };
 
 /**
- * Compute center point and search radius (nm) for a single adsb.lol query.
+ * Great-circle distance in nautical miles between two geographic coordinates.
+ */
+const greatCircleDistanceNm = (lat1, lon1, lat2, lon2) => {
+    const toRad = Math.PI / 180;
+    const dLat = (lat2 - lat1) * toRad;
+    const dLon = (lon2 - lon1) * toRad;
+    const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLon / 2) ** 2;
+    return 2 * EARTH_RADIUS_NM * Math.asin(Math.min(1, Math.sqrt(a)));
+};
+
+/**
+ * Compute center point and exact great-circle corner search radius (nm) for an adsb.lol query.
  */
 const bboxCenterAndRadiusNm = (minLat, maxLat, minLon, maxLon) => {
     const centerLat = (minLat + maxLat) / 2;
     const centerLon = (minLon + maxLon) / 2;
-    const latNm = (Math.abs(maxLat - minLat) / 2) * 60;
-    const lonNm = (Math.abs(maxLon - minLon) / 2) * 60 * Math.max(0.2, Math.cos((centerLat * Math.PI) / 180));
-    const neededNm = Math.ceil(Math.sqrt(latNm * latNm + lonNm * lonNm));
-    const radiusNm = Math.min(ADSB_LOL_MAX_RADIUS_NM, Math.max(25, neededNm));
+    const northCornerNm = greatCircleDistanceNm(centerLat, centerLon, maxLat, maxLon);
+    const southCornerNm = greatCircleDistanceNm(centerLat, centerLon, minLat, maxLon);
+    const neededNm = Math.ceil(Math.max(northCornerNm, southCornerNm));
+    const radiusNm = Math.min(ADSB_LOL_MAX_DIST_NM, Math.max(25, neededNm));
     return { centerLat, centerLon, radiusNm, neededNm };
 };
 
 /**
- * Plan a set of quantized adsb.lol query tiles (at most MAX_ADSB_TILES = 8)
- * so local, regional, continental, AND global viewports load real flights accurately
- * without exceeding Cloudflare Worker subrequest limits.
+ * Plan quantized adsb.lol query tiles (strictly <= MAX_ADSB_TILES = 2 subrequests):
+ * - Local (<= 250nm): 1 quantized point query (0.5° grid, 25nm radius steps)
+ * - Regional (250nm..2500nm, e.g. Europe or USA): 1 wide-radius query (2° grid, 100nm steps)
+ * - Extreme regional (> 2500nm diagonal) or Global overview (> 80° span): at most 2 macro queries
+ * Keeping subrequests to 1–2 eliminates adsb.lol HTTP 429 burst throttling and Worker connection queueing.
  */
 const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
     const width = Math.abs(maxLon - minLon);
     const height = Math.abs(maxLat - minLat);
+    const centerLat = (minLat + maxLat) / 2;
+    const centerLon = (minLon + maxLon) / 2;
 
-    // 1. Wide / Global overview (> 80°): pick up to MAX_ADSB_TILES major aviation hubs inside/near bbox
+    // 1. Wide / Global overview (> 80°): pick at most MAX_ADSB_TILES (2) fixed 2500nm macro sectors
     if (width > OVERVIEW_BBOX_THRESHOLD_DEG || height > OVERVIEW_BBOX_THRESHOLD_DEG) {
-        const margin = 6;
-        const inViewHubs = GLOBAL_AVIATION_HUBS.filter(
-            (h) => h.lat >= (minLat - margin) && h.lat <= (maxLat + margin) &&
-                   h.lon >= (minLon - margin) && h.lon <= (maxLon + margin)
-        );
-        const chosen = (inViewHubs.length > 0 ? inViewHubs : GLOBAL_AVIATION_HUBS).slice(0, MAX_ADSB_TILES);
+        const ranked = GLOBAL_MACRO_SECTORS
+            .map((sector) => ({
+                sector,
+                distNm: greatCircleDistanceNm(centerLat, centerLon, sector.lat, sector.lon),
+            }))
+            .sort((a, b) => a.distNm - b.distNm)
+            .slice(0, MAX_ADSB_TILES);
+
         return {
             mode: 'overview',
-            tiles: chosen.map((h) => ({
-                key: `hub:${h.id}`,
-                lat: h.lat,
-                lon: h.lon,
-                radiusNm: ADSB_LOL_MAX_RADIUS_NM,
+            tiles: ranked.map(({ sector }) => ({
+                key: `macro:${sector.id}`,
+                lat: sector.lat,
+                lon: sector.lon,
+                radiusNm: sector.radiusNm,
             })),
         };
     }
 
-    // 2. Single circle fits entire viewport (neededNm <= 250nm)
+    // 2. Local viewport (neededNm <= 250nm): 1 tight circle
     const single = bboxCenterAndRadiusNm(minLat, maxLat, minLon, maxLon);
     if (single.neededNm <= ADSB_LOL_MAX_RADIUS_NM) {
-        // Quantize center to 0.5° grid for high cache hit ratio while adding small buffer to radius
         const qLat = Math.round(single.centerLat * 2) / 2;
         const qLon = Math.round(single.centerLon * 2) / 2;
-        const bufferedRadius = Math.min(ADSB_LOL_MAX_RADIUS_NM, single.radiusNm + 25);
+        const bufferedRadius = Math.min(ADSB_LOL_MAX_RADIUS_NM, single.neededNm + 25);
         const qRadius = Math.min(ADSB_LOL_MAX_RADIUS_NM, Math.ceil(bufferedRadius / 25) * 25);
         return {
             mode: 'local',
@@ -319,36 +339,48 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
         };
     }
 
-    // 3. Regional / Continental viewport (e.g. all of Europe or USA at zoom 4-6):
-    // Tile the bbox with up to MAX_ADSB_TILES (e.g. 2x2, 2x3, or 2x4) 250nm circles.
-    const midLatRad = (((minLat + maxLat) / 2) * Math.PI) / 180;
-    const cosLat = Math.max(0.25, Math.cos(midLatRad));
-    // Effective coverage diameter of a 250nm circle is ~7.5° lat and ~(7.5° / cosLat) lon
-    const idealRows = Math.max(1, Math.min(3, Math.ceil(height / 7.5)));
-    const maxColsAllowed = Math.max(1, Math.floor(MAX_ADSB_TILES / idealRows));
-    const idealCols = Math.max(1, Math.min(maxColsAllowed, Math.ceil(width / (7.5 / cosLat))));
-
-    const tiles = [];
-    const latStep = height / idealRows;
-    const lonStep = width / idealCols;
-
-    for (let r = 0; r < idealRows; r++) {
-        const rawLat = minLat + (r + 0.5) * latStep;
-        // Quantize regional tile centers to 2° grid for strong edge caching on pan
-        const qLat = Math.max(-85, Math.min(85, Math.round(rawLat / 2) * 2));
-        for (let c = 0; c < idealCols; c++) {
-            const rawLon = minLon + (c + 0.5) * lonStep;
-            const qLon = Math.max(-180, Math.min(180, Math.round(rawLon / 2) * 2));
-            const key = `grid:${qLat}:${qLon}:250`;
-            if (!tiles.some((t) => t.key === key)) {
-                tiles.push({ key, lat: qLat, lon: qLon, radiusNm: ADSB_LOL_MAX_RADIUS_NM });
-            }
-        }
+    // 3. Regional / Continental viewport (250nm < neededNm <= 2500nm): 1 wide-radius query!
+    // Add +100nm buffer to absorb 2° center quantization (~85nm max shift) while boosting cache hit rate.
+    if (single.neededNm <= ADSB_LOL_MAX_DIST_NM) {
+        const qLat = Math.max(-85, Math.min(85, Math.round(single.centerLat / 2) * 2));
+        const qLon = Math.max(-180, Math.min(180, Math.round(single.centerLon / 2) * 2));
+        const bufferedRadius = Math.min(ADSB_LOL_MAX_DIST_NM, single.neededNm + 100);
+        const qRadius = Math.min(ADSB_LOL_MAX_DIST_NM, Math.ceil(bufferedRadius / 100) * 100);
+        return {
+            mode: 'regional',
+            tiles: [{
+                key: `reg:${qLat}:${qLon}:${qRadius}`,
+                lat: qLat,
+                lon: qLon,
+                radiusNm: qRadius,
+            }],
+        };
     }
+
+    // 4. Very large equatorial regional box (neededNm > 2500nm within <=80° span): split into 2 halves
+    const splitHorizontally = width >= height;
+    const halves = splitHorizontally
+        ? [
+            { lat: centerLat, lon: minLon + width * 0.25 },
+            { lat: centerLat, lon: minLon + width * 0.75 },
+        ]
+        : [
+            { lat: minLat + height * 0.25, lon: centerLon },
+            { lat: minLat + height * 0.75, lon: centerLon },
+        ];
 
     return {
         mode: 'regional',
-        tiles: tiles.slice(0, MAX_ADSB_TILES),
+        tiles: halves.slice(0, MAX_ADSB_TILES).map((pt) => {
+            const qLat = Math.max(-85, Math.min(85, Math.round(pt.lat / 2) * 2));
+            const qLon = Math.max(-180, Math.min(180, Math.round(pt.lon / 2) * 2));
+            return {
+                key: `reg:${qLat}:${qLon}:${ADSB_LOL_MAX_DIST_NM}`,
+                lat: qLat,
+                lon: qLon,
+                radiusNm: ADSB_LOL_MAX_DIST_NM,
+            };
+        }),
     };
 };
 
@@ -591,12 +623,15 @@ module.exports = {
     MAX_BBOX_DEGREES,
     OVERVIEW_BBOX_THRESHOLD_DEG,
     ADSB_LOL_MAX_RADIUS_NM,
+    ADSB_LOL_MAX_DIST_NM,
     MAX_ADSB_TILES,
     MAX_RETURNED_FLIGHTS,
+    GLOBAL_MACRO_SECTORS,
     GLOBAL_AVIATION_HUBS,
     getAircraftType,
     normalizeDegrees,
     isValidCoord,
+    greatCircleDistanceNm,
     parseAndNormalizeBbox,
     transformState,
     filterFlightObjects,

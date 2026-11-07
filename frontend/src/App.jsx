@@ -14,8 +14,18 @@ import {
     MAPBOX_TOKEN,
     OVERVIEW_BBOX_THRESHOLD_DEG,
     FETCH_INTERVAL_MS,
+    FLIGHTS_REQUEST_TIMEOUT_MS,
+    SEARCH_REQUEST_TIMEOUT_MS,
+    MAX_FETCH_RETRIES,
+    RETRY_BASE_DELAY_MS,
+    TRANSIENT_TOAST_DURATION_MS,
 } from './config/appConfig';
 import { quantizeBounds, normalizeIcao24 } from './utils/trackUtils';
+import {
+    fetchApiWithFailover,
+    isTimeoutError,
+    isCallerAbortError,
+} from './utils/apiClient';
 import './App.css';
 
 const STATUS = {
@@ -41,8 +51,10 @@ const App = () => {
     const [isSearchingGlobal, setIsSearchingGlobal] = useState(false);
     const [activeApiUrl, setActiveApiUrl] = useState(API_URL);
 
+    const flightsRef = useRef(flights);
     const activeApiUrlRef = useRef(activeApiUrl);
     const abortControllerRef = useRef(null);
+    const searchAbortRef = useRef(null);
     const pollTimerRef = useRef(null);
     const retryTimerRef = useRef(null);
     const toastTimerRef = useRef(null);
@@ -51,9 +63,10 @@ const App = () => {
     const retryCountRef = useRef(0);
     const mapActionsRef = useRef(null);
 
+    flightsRef.current = flights;
     activeApiUrlRef.current = activeApiUrl;
 
-    const showTransientToast = useCallback((type, text, durationMs = 4500) => {
+    const showTransientToast = useCallback((type, text, durationMs = TRANSIENT_TOAST_DURATION_MS) => {
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         setBanner({ type, text, canRetry: false });
         if (durationMs > 0) {
@@ -63,20 +76,30 @@ const App = () => {
         }
     }, []);
 
-    const clearScheduledPoll = useCallback(() => {
+    const clearScheduledTimers = useCallback(() => {
         if (pollTimerRef.current) {
             clearTimeout(pollTimerRef.current);
             pollTimerRef.current = null;
         }
+        if (retryTimerRef.current) {
+            clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+        }
     }, []);
 
-    const fetchFlights = useCallback(async ({ isRetry = false } = {}) => {
+    const handleApiFailover = useCallback((cloudUrl) => {
+        setActiveApiUrl(cloudUrl);
+        activeApiUrlRef.current = cloudUrl;
+        showTransientToast('info', 'Local server offline — connected to live Cloudflare API.');
+    }, [showTransientToast]);
+
+    const fetchFlights = useCallback(async () => {
         if (!MAPBOX_TOKEN) return;
         const rawBounds = lastBoundsRef.current;
         if (!rawBounds) return;
         if (document.visibilityState === 'hidden') return;
 
-        clearScheduledPoll();
+        clearScheduledTimers();
 
         if (abortControllerRef.current) {
             abortControllerRef.current.abort();
@@ -88,54 +111,18 @@ const App = () => {
         setStatus((prev) => (prev === STATUS.IDLE ? STATUS.LOADING : prev));
 
         const qBounds = quantizeBounds(rawBounds);
-        const queryStr = `?lat_min=${qBounds.lat_min}&lon_min=${qBounds.lon_min}&lat_max=${qBounds.lat_max}&lon_max=${qBounds.lon_max}`;
+        const path = `/api/flights?lat_min=${qBounds.lat_min}&lon_min=${qBounds.lon_min}&lat_max=${qBounds.lat_max}&lon_max=${qBounds.lon_max}`;
 
-        const requestFromBase = async (baseUrl) => {
-            const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 14_000);
-            try {
-                const res = await fetch(`${baseUrl}/api/flights${queryStr}`, {
-                    method: 'GET',
-                    headers: { Accept: 'application/json' },
-                    signal: controller.signal,
-                });
-                if (!res.ok) {
-                    let errPayload = null;
-                    try {
-                        errPayload = await res.json();
-                    } catch (_) {
-                        // Ignore non-JSON error body
-                    }
-                    const err = new Error(errPayload?.message || `HTTP ${res.status}`);
-                    err.httpStatus = res.status;
-                    throw err;
-                }
-                return await res.json();
-            } finally {
-                clearTimeout(timeoutId);
-            }
-        };
+        let retryScheduled = false;
 
         try {
-            let baseUrl = activeApiUrlRef.current;
-            let data;
-            try {
-                data = await requestFromBase(baseUrl);
-            } catch (primaryErr) {
-                if (controller.signal.aborted && primaryErr?.message !== 'timeout') {
-                    return;
-                }
-                // In local dev (empty API_URL), seamlessly fail over to Cloudflare Worker if localhost:3001 isn't running
-                const canFailoverToCloud = !baseUrl && FALLBACK_API_URL;
-                if (canFailoverToCloud && (!primaryErr.httpStatus || primaryErr.httpStatus >= 500)) {
-                    baseUrl = FALLBACK_API_URL;
-                    setActiveApiUrl(FALLBACK_API_URL);
-                    activeApiUrlRef.current = FALLBACK_API_URL;
-                    data = await requestFromBase(FALLBACK_API_URL);
-                    showTransientToast('info', 'Local server offline — connected to live Cloudflare API.', 5000);
-                } else {
-                    throw primaryErr;
-                }
-            }
+            const data = await fetchApiWithFailover(path, {
+                baseUrl: activeApiUrlRef.current,
+                fallbackBaseUrl: FALLBACK_API_URL,
+                timeoutMs: FLIGHTS_REQUEST_TIMEOUT_MS,
+                signal: controller.signal,
+                onFailover: handleApiFailover,
+            });
 
             if (controller.signal.aborted) return;
 
@@ -156,11 +143,7 @@ const App = () => {
             lastFetchEpochRef.current = Date.now();
             retryCountRef.current = 0;
 
-            if (sanitized.length === 0) {
-                setStatus(STATUS.EMPTY);
-            } else {
-                setStatus(STATUS.SUCCESS);
-            }
+            setStatus(sanitized.length === 0 ? STATUS.EMPTY : STATUS.SUCCESS);
 
             if (data?._fallback) {
                 setBanner({
@@ -172,57 +155,68 @@ const App = () => {
                 setBanner((prev) => (prev?.canRetry ? null : prev));
             }
         } catch (err) {
-            if (controller.signal.aborted && err?.message !== 'timeout') return;
+            if (isCallerAbortError(err, controller.signal)) return;
+
+            const timedOut = isTimeoutError(err);
+            const shouldAutoRetry = timedOut || !err.httpStatus || err.httpStatus >= 500;
+            const canRetryQuietly = shouldAutoRetry && retryCountRef.current < MAX_FETCH_RETRIES;
+
+            if (canRetryQuietly) {
+                const attemptNumber = retryCountRef.current + 1;
+                const backoffMs = Math.pow(2, retryCountRef.current) * RETRY_BASE_DELAY_MS;
+                retryCountRef.current = attemptNumber;
+                retryScheduled = true;
+                retryTimerRef.current = setTimeout(() => {
+                    fetchFlights();
+                }, backoffMs);
+
+                // Keep existing dead-reckoning traffic smooth during transient background retries
+                if (flightsRef.current.length > 0) {
+                    console.warn(`[Flights Fetch] Transient ${timedOut ? 'timeout' : 'network error'} — auto-retry ${attemptNumber}/${MAX_FETCH_RETRIES} in ${backoffMs}ms.`);
+                    return;
+                }
+            }
 
             console.error('[Flights Fetch] Error:', err);
             let msg = 'Unable to load live flight data.';
-            let shouldAutoRetry = false;
-
             if (err.httpStatus === 413) {
                 msg = 'Viewport area is very wide — zoom in slightly to load dense local flights.';
             } else if (err.httpStatus === 429) {
                 msg = 'Upstream rate limit reached. Waiting for next refresh window.';
-            } else if (err.httpStatus >= 500 || err?.message === 'timeout') {
-                msg = 'Flight feed timed out. Retrying automatically...';
-                shouldAutoRetry = true;
+            } else if (timedOut || err.httpStatus >= 500) {
+                msg = retryScheduled
+                    ? 'Flight feed timed out. Retrying automatically...'
+                    : 'Flight feed temporarily slow. Click Retry or wait for next scan.';
             } else if (err?.message) {
                 msg = err.message;
             }
 
-            setStatus(STATUS.API_ERROR);
-            setBanner({ type: 'error', text: msg, canRetry: true });
-
-            if (shouldAutoRetry && retryCountRef.current < 2 && !isRetry) {
-                const backoffMs = Math.pow(2, retryCountRef.current) * 1500;
-                retryCountRef.current += 1;
-                if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-                retryTimerRef.current = setTimeout(() => {
-                    fetchFlights({ isRetry: true });
-                }, backoffMs);
+            if (flightsRef.current.length === 0) {
+                setStatus(STATUS.API_ERROR);
             }
+            setBanner({ type: 'error', text: msg, canRetry: true });
         } finally {
             setIsRefreshing(false);
-            if (!controller.signal.aborted && document.visibilityState !== 'hidden') {
-                clearScheduledPoll();
+            if (!controller.signal.aborted && !retryScheduled && document.visibilityState !== 'hidden') {
                 pollTimerRef.current = setTimeout(() => {
                     fetchFlights();
                 }, FETCH_INTERVAL_MS);
             }
         }
-    }, [clearScheduledPoll, showTransientToast]);
+    }, [clearScheduledTimers, handleApiFailover]);
 
     // Pause polling when tab is hidden; refresh cleanly when returning to tab
     useEffect(() => {
         const handleVisibilityChange = () => {
             if (document.visibilityState === 'hidden') {
-                clearScheduledPoll();
+                clearScheduledTimers();
                 abortControllerRef.current?.abort();
             } else if (lastBoundsRef.current) {
                 const ageMs = Date.now() - lastFetchEpochRef.current;
                 if (ageMs >= FETCH_INTERVAL_MS - 2000) {
                     fetchFlights();
                 } else {
-                    clearScheduledPoll();
+                    clearScheduledTimers();
                     pollTimerRef.current = setTimeout(fetchFlights, FETCH_INTERVAL_MS - ageMs);
                 }
             }
@@ -231,12 +225,12 @@ const App = () => {
         document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
             document.removeEventListener('visibilitychange', handleVisibilityChange);
-            clearScheduledPoll();
-            if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+            clearScheduledTimers();
             if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
             abortControllerRef.current?.abort();
+            searchAbortRef.current?.abort();
         };
-    }, [clearScheduledPoll, fetchFlights]);
+    }, [clearScheduledTimers, fetchFlights]);
 
     const handleBoundsChange = useCallback((bounds) => {
         lastBoundsRef.current = bounds;
@@ -290,27 +284,33 @@ const App = () => {
             return;
         }
 
+        if (searchAbortRef.current) {
+            searchAbortRef.current.abort();
+        }
+        const searchController = new AbortController();
+        searchAbortRef.current = searchController;
+
         setIsSearchingGlobal(true);
         try {
-            const base = activeApiUrlRef.current || '';
-            const res = await fetch(`${base}/api/search?q=${encodeURIComponent(q)}`, {
-                headers: { Accept: 'application/json' },
+            const payload = await fetchApiWithFailover(`/api/search?q=${encodeURIComponent(q)}`, {
+                baseUrl: activeApiUrlRef.current,
+                fallbackBaseUrl: FALLBACK_API_URL,
+                timeoutMs: SEARCH_REQUEST_TIMEOUT_MS,
+                signal: searchController.signal,
+                onFailover: handleApiFailover,
             });
 
-            if (res.ok) {
-                const payload = await res.json();
-                const found = Array.isArray(payload?.flights) && payload.flights.length > 0
-                    ? payload.flights[0]
-                    : null;
+            const found = Array.isArray(payload?.flights) && payload.flights.length > 0
+                ? payload.flights[0]
+                : null;
 
-                if (found) {
-                    setFlights((prev) => {
-                        const exists = prev.some((p) => normalizeIcao24(p.icao24) === normalizeIcao24(found.icao24));
-                        return exists ? prev : [found, ...prev];
-                    });
-                    handleSelectFlightObject(found);
-                    return;
-                }
+            if (found) {
+                setFlights((prev) => {
+                    const exists = prev.some((p) => normalizeIcao24(p.icao24) === normalizeIcao24(found.icao24));
+                    return exists ? prev : [found, ...prev];
+                });
+                handleSelectFlightObject(found);
+                return;
             }
 
             // Fallback to partial match in current viewport if global lookup returned empty
@@ -324,13 +324,16 @@ const App = () => {
                 return;
             }
 
-            showTransientToast('warning', `No active airborne flight found matching "${q}".`, 4000);
-        } catch (_) {
-            showTransientToast('warning', `Unable to search globally for "${q}" right now.`, 4000);
+            showTransientToast('warning', `No active airborne flight found matching "${q}".`);
+        } catch (err) {
+            if (isCallerAbortError(err, searchController.signal)) return;
+            showTransientToast('warning', `Unable to search globally for "${q}" right now.`);
         } finally {
-            setIsSearchingGlobal(false);
+            if (searchAbortRef.current === searchController) {
+                setIsSearchingGlobal(false);
+            }
         }
-    }, [flights, handleSelectFlightObject, showTransientToast]);
+    }, [flights, handleApiFailover, handleSelectFlightObject, showTransientToast]);
 
     const handleManualRefresh = useCallback(() => {
         retryCountRef.current = 0;

@@ -33,10 +33,10 @@ A full-stack, real-time global aviation radar web application built with **React
 ## Key Capabilities & Engineering Highlights
 
 - **Full-Scale Airspace Coverage (Local, Regional & Global Corridors)**
-  - Dynamically plans quantized ADS-B tile queries (`<= 8` upstream subrequests per request) across three automatic viewport modes:
-    1. **Single-Circle Mode (`<= 250 NM`):** `0.5°`-quantized center + `25 NM`-stepped radius for airport and metro views.
-    2. **Regional Grid Mode (`<= 80°` span):** Up to `2×4` overlapping `250 NM` tiles covering entire countries and continents without gaps.
-    3. **Global Corridor Overview (`> 80°` span):** Samples up to `8` of `16` major worldwide aviation hubs so world-zoom views render live transcontinental traffic without triggering `HTTP 413` errors or exhausting Cloudflare subrequest limits.
+  - Dynamically plans quantized ADS-B queries (`<= 2` upstream subrequests per request) across three automatic viewport modes:
+    1. **Local Mode (`<= 250 NM`):** `1` quantized circle (`0.5°` grid + `25 NM` radius steps) for airport and metro views.
+    2. **Regional Continental Mode (`<= 80°` span):** `1` wide-radius query (`2°` grid + `100 NM` steps up to `2,500 NM`, or `2` halves on extreme equatorial spans) covering entire countries and continents without triggering `adsb.lol` `HTTP 429` burst limits or Cloudflare's `6`-connection queue.
+    3. **Global Macro-Sector Overview (`> 80°` span):** Samples up to `2` fixed `2,500 NM`-radius macro-corridors (`emea`, `americas`, `apac`, `south`, `latam`) so world-zoom views render live transcontinental traffic quickly with high Edge Cache hit rates.
 - **20 Hz Spherical Dead-Reckoning & Smooth Poll Blending**
   - Extrapolates every airborne aircraft along great-circle geodesics (`extrapolatePosition`) at `20 Hz` (`50 ms` ticks) using live ground speed, true track, and turn rate (`track_rate`), capped at `32s` if connectivity drops.
   - Smoothly reconciles newly polled ADS-B fixes over a `2.8s` quadratic easing window (`CORRECTION_BLEND_MS`) to eliminate marker teleportation.
@@ -75,7 +75,7 @@ flowchart LR
     end
 
     subgraph Upstreams["Live ADS-B Data Providers"]
-        ADSB["adsb.lol v2 API\n(Multi-tile <= 8 subrequests,\nHex, Callsign & Reg Lookup)"]
+        ADSB["adsb.lol v2 API\n(1–2 Wide-Radius Queries <= 2500 NM,\nHex, Callsign & Reg Lookup)"]
         OpenSky["OpenSky Network OAuth2 API\n(State Vectors, Flight Routes\n& Historical Tracks + Circuit Breaker)"]
     end
 
@@ -88,14 +88,14 @@ flowchart LR
 
 ## Tech Stack
 
-| Layer | Technology | Role |
-|---|---|---|
-| **Frontend UI** | React 18, Vite 5, Vanilla CSS | Responsive cockpit navigation, state orchestration, Vite chunk splitting (`mapbox`, `vendor`) |
-| **Geospatial Engine** | Mapbox GL JS v3 (`navigation-night-v1`) | GPU-accelerated WebGL aircraft symbols, live-anchored popups, and GeoJSON flight trails |
-| **Production Backend** | Cloudflare Workers (`Wrangler v4`) | Globally distributed serverless API with `caches.default` Edge Cache & `ctx.waitUntil` |
-| **Local Backend** | Node.js `>=22` LTS, Express 4, `dotenv`, `cors` | Zero-friction local API server sharing 100% of domain logic with the Worker |
-| **ADS-B Telemetry** | `adsb.lol` v2 API + OpenSky Network REST/OAuth2 | Live airborne state vectors, aircraft registrations/types, airport routes, and track history |
-| **Quality & CI/CD** | Node `--test` runner, ESLint 8, GitHub Actions | Automated backend/frontend tests, Worker dry-run bundling, zero-warning lint, GitHub Pages deploy |
+| Layer                  | Technology                                      | Role                                                                                              |
+| ---------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| **Frontend UI**        | React 18, Vite 5, Vanilla CSS                   | Responsive cockpit navigation, state orchestration, Vite chunk splitting (`mapbox`, `vendor`)     |
+| **Geospatial Engine**  | Mapbox GL JS v3 (`navigation-night-v1`)         | GPU-accelerated WebGL aircraft symbols, live-anchored popups, and GeoJSON flight trails           |
+| **Production Backend** | Cloudflare Workers (`Wrangler v4`)              | Globally distributed serverless API with `caches.default` Edge Cache & `ctx.waitUntil`            |
+| **Local Backend**      | Node.js `>=22` LTS, Express 4, `dotenv`, `cors` | Zero-friction local API server sharing 100% of domain logic with the Worker                       |
+| **ADS-B Telemetry**    | `adsb.lol` v2 API + OpenSky Network REST/OAuth2 | Live airborne state vectors, aircraft registrations/types, airport routes, and track history      |
+| **Quality & CI/CD**    | Node `--test` runner, ESLint 8, GitHub Actions  | Automated backend/frontend tests, Worker dry-run bundling, zero-warning lint, GitHub Pages deploy |
 
 ---
 
@@ -108,8 +108,8 @@ global-real-time-flight-tracker/
 │       └── deploy.yml                # Node 22 CI/CD: backend tests, Worker dry-run, lint, frontend tests, Pages deploy
 ├── backend/
 │   ├── lib/
-│   │   ├── flightService.js          # Shared service: caching, singleflight coalescing, circuit breaker, endpoints
-│   │   ├── flightUtils.js            # BBox normalization, <=8 tile planner, state transforms, deduplication
+│   │   ├── flightService.js          # Shared service: full-stream timeouts, stale-if-error cache, coalescing, endpoints
+│   │   ├── flightUtils.js            # BBox normalization, <=2 wide-radius planner, state transforms, deduplication
 │   │   ├── icaoCountry.js            # Binary-search ICAO24 country ranges, tail prefixes, aircraft & airline lookup
 │   │   └── openskyApi.js             # OpenSky OAuth2 URL, hex validation, route & trajectory fetchers
 │   ├── test/
@@ -134,6 +134,7 @@ global-real-time-flight-tracker/
 │   │   ├── config/
 │   │   │   └── appConfig.js          # Centralized API URLs, Mapbox style, polling & kinematic constants
 │   │   ├── utils/
+│   │   │   ├── apiClient.js          # Shared JSON HTTP client with isolated per-attempt timeouts & cloud failover
 │   │   │   ├── popupBuilder.js       # XSS-safe HTML telemetry card builder for Mapbox popups
 │   │   │   └── trackUtils.js         # Great-circle extrapolation, bearing math, symbol rotation, formatters
 │   │   ├── App.jsx                   # Top-level state linking TopNav search & telemetry with FlightMap
@@ -160,7 +161,7 @@ global-real-time-flight-tracker/
 
 - **Node.js `>= 22.0.0` LTS** and **npm** (required by `wrangler@4` and built-in `node --test`)
 - **Mapbox Public Access Token** (`pk.*`) — create a free token at [account.mapbox.com/access-tokens](https://account.mapbox.com/access-tokens/)
-- *(Optional)* **OpenSky Network OAuth2 Client Credentials** — register at [opensky-network.org](https://opensky-network.org/) (`My OpenSky` → `Client Credentials`). If omitted, the backend seamlessly serves live traffic via `adsb.lol`.
+- _(Optional)_ **OpenSky Network OAuth2 Client Credentials** — register at [opensky-network.org](https://opensky-network.org/) (`My OpenSky` → `Client Credentials`). If omitted, the backend seamlessly serves live traffic via `adsb.lol`.
 
 ### 1. Clone the Repository
 
@@ -179,11 +180,11 @@ cp .env.example .env
 
 Edit `backend/.env` (git-ignored):
 
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `PORT` | No | `3001` | Local Express listening port |
-| `OPENSKY_CLIENT_ID` | Optional | — | OpenSky OAuth2 client ID (enables OpenSky state vectors & airport route pairs) |
-| `OPENSKY_CLIENT_SECRET` | Optional | — | OpenSky OAuth2 client secret |
+| Variable                | Required | Default | Description                                                                    |
+| ----------------------- | -------- | ------- | ------------------------------------------------------------------------------ |
+| `PORT`                  | No       | `3001`  | Local Express listening port                                                   |
+| `OPENSKY_CLIENT_ID`     | Optional | —       | OpenSky OAuth2 client ID (enables OpenSky state vectors & airport route pairs) |
+| `OPENSKY_CLIENT_SECRET` | Optional | —       | OpenSky OAuth2 client secret                                                   |
 
 Start the backend with hot reload:
 
@@ -203,11 +204,11 @@ cp .env.example .env.local
 
 Edit `frontend/.env.local` (git-ignored):
 
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `VITE_MAPBOX_TOKEN` | **Yes** | — | Mapbox GL public access token (`pk.*`) |
-| `VITE_API_URL` | No | `""` (dev) / Worker URL (prod) | Leave empty in local dev so Vite proxies `/api/*` → `http://localhost:3001` |
-| `VITE_BASE_PATH` | No | `/` | Asset base path (`/global-real-time-flight-tracker/` on GitHub Pages) |
+| Variable            | Required | Default                        | Description                                                                 |
+| ------------------- | -------- | ------------------------------ | --------------------------------------------------------------------------- |
+| `VITE_MAPBOX_TOKEN` | **Yes**  | —                              | Mapbox GL public access token (`pk.*`)                                      |
+| `VITE_API_URL`      | No       | `""` (dev) / Worker URL (prod) | Leave empty in local dev so Vite proxies `/api/*` → `http://localhost:3001` |
+| `VITE_BASE_PATH`    | No       | `/`                            | Asset base path (`/global-real-time-flight-tracker/` on GitHub Pages)       |
 
 Start the Vite dev server:
 
@@ -224,19 +225,20 @@ Open `http://localhost:5173` in your browser.
 ## API Reference
 
 Base URLs:
+
 - **Production (Cloudflare Worker):** `https://global-flight-tracker-api.smah0085.workers.dev`
 - **Local Development (Express):** `http://localhost:3001`
 
 ### Endpoints Summary
 
-| Method & Path | Query Parameters | Edge `Cache-Control` | Description |
-|---|---|---|---|
-| `GET /` | — | `no-store` | Health check, OAuth/circuit-breaker status, and endpoint index |
-| `GET /api/flights` | `lat_min`, `lon_min`, `lat_max`, `lon_max` | `public, max-age=8, s-maxage=10, stale-while-revalidate=15` | Live airborne flights across any zoom level (local, regional, or global overview) |
-| `GET /api/search` | `q` (`>= 2` chars: callsign, hex, tail reg, or type) | `public, max-age=10, s-maxage=12` | Worldwide live aircraft search combining cache + `adsb.lol` hex/callsign/reg endpoints |
-| `GET /api/flight-info` | `icao24` (6-char hex, e.g. `3c6444`) | `public, max-age=600, s-maxage=1800` | Departure/arrival airport codes (OpenSky) enriched with live registration, type & airline (`adsb.lol`) |
-| `GET /api/flight-track` | `icao24` (6-char hex) | `public, max-age=120, s-maxage=300` | Historical & live trajectory waypoints (`[time, lat, lon, baro_altitude, true_track, on_ground]`) |
-| `GET /api/diagnostics` | — | `no-store` | Upstream reachability & latency check for `adsb.lol` and OpenSky OAuth2 |
+| Method & Path           | Query Parameters                                     | Edge `Cache-Control`                                        | Description                                                                                            |
+| ----------------------- | ---------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `GET /`                 | —                                                    | `no-store`                                                  | Health check, OAuth/circuit-breaker status, and endpoint index                                         |
+| `GET /api/flights`      | `lat_min`, `lon_min`, `lat_max`, `lon_max`           | `public, max-age=8, s-maxage=10, stale-while-revalidate=15` | Live airborne flights across any zoom level (local, regional, or global overview)                      |
+| `GET /api/search`       | `q` (`>= 2` chars: callsign, hex, tail reg, or type) | `public, max-age=10, s-maxage=12`                           | Worldwide live aircraft search combining cache + `adsb.lol` hex/callsign/reg endpoints                 |
+| `GET /api/flight-info`  | `icao24` (6-char hex, e.g. `3c6444`)                 | `public, max-age=600, s-maxage=1800`                        | Departure/arrival airport codes (OpenSky) enriched with live registration, type & airline (`adsb.lol`) |
+| `GET /api/flight-track` | `icao24` (6-char hex)                                | `public, max-age=120, s-maxage=300`                         | Historical & live trajectory waypoints (`[time, lat, lon, baro_altitude, true_track, on_ground]`)      |
+| `GET /api/diagnostics`  | —                                                    | `no-store`                                                  | Upstream reachability & latency check for `adsb.lol` and OpenSky OAuth2                                |
 
 ### Example Requests
 
@@ -294,14 +296,14 @@ Each item in `flights[]` exposes consistent SI and aviation units regardless of 
 
 To operate reliably inside the **Cloudflare Workers Free Tier** (`100,000` requests/day, `10 ms` CPU time/invocation, `50` subrequests/request) and respect `adsb.lol` & OpenSky rate policies:
 
-| Layer | Safeguard | Implementation |
-|---|---|---|
-| **Client Polling** | `15s` poll interval + `500 ms` pan/zoom debounce + `AbortController` | Cancels superseded viewport requests immediately and pauses both network polling and animation timers when `document.hidden` is `true` |
-| **Coordinate Quantization** | `0.5°` grid rounding (`quantizeBounds` & `buildEdgeCacheKey`) | Nearby pan/zoom viewports share identical Cloudflare Edge Cache and isolate cache keys |
-| **Subrequest Cap** | Hard ceiling of `<= 8` `adsb.lol` tile subrequests | Leaves `> 80%` headroom below Cloudflare's `50`-subrequest limit even on uncached continental or world views |
-| **Multi-Tier Caching** | Cloudflare `caches.default` + `BoundedTtlCache` | Caches tiles (`12s`), bounding boxes (`8s`), search queries (`15s`), flight info (`1h`), and tracks (`5m`) |
-| **Singleflight Coalescing** | `coalesce(key, fn)` in `flightService.js` | Concurrent identical misses share one in-flight upstream promise |
-| **Edge Circuit Breaker** | `5-minute` cooldown (`CIRCUIT_BREAKER_COOLDOWN_MS`) | Trips automatically when OpenSky blocks or times out (`3.5s` budget) from Cloudflare POPs, routing directly to `adsb.lol` with zero user-facing latency |
+| Layer                       | Safeguard                                                            | Implementation                                                                                                                                          |
+| --------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Client Polling**          | `15s` poll interval + `500 ms` pan/zoom debounce + `AbortController` | Cancels superseded viewport requests immediately and pauses both network polling and animation timers when `document.hidden` is `true`                  |
+| **Coordinate Quantization** | `0.5°` grid rounding (`quantizeBounds` & `buildEdgeCacheKey`)        | Nearby pan/zoom viewports share identical Cloudflare Edge Cache and isolate cache keys                                                                  |
+| **Subrequest Cap**          | Hard ceiling of `<= 2` `adsb.lol` queries (`<= 2,500 NM`)            | Eliminates `adsb.lol` `HTTP 429` burst rate-limiting and stays `3×` below Cloudflare's `6`-concurrent-connection limit                                  |
+| **Multi-Tier Caching**      | Cloudflare `caches.default` + `BoundedTtlCache` (`90s` stale grace)  | Caches tiles (`12s`), bounding boxes (`10s`), search (`15s`), flight info (`1h`), and serves stale-if-error data instantaneously on upstream hiccups    |
+| **Singleflight Coalescing** | `coalesce(key, fn)` in `flightService.js`                            | Concurrent identical misses share one in-flight upstream promise                                                                                        |
+| **Edge Circuit Breaker**    | `5-minute` cooldown (`CIRCUIT_BREAKER_COOLDOWN_MS`)                  | Trips automatically when OpenSky blocks or times out (`3.5s` budget) from Cloudflare POPs, routing directly to `adsb.lol` with zero user-facing latency |
 
 ---
 
@@ -347,6 +349,7 @@ Triggered on every `push` and `pull_request` targeting `main` (plus manual `work
    - Deploys the verified `frontend/dist` artifact to **GitHub Pages** (`https://hesam.me/global-real-time-flight-tracker/`).
 
 **Required GitHub Repository Secret:**
+
 - `VITE_MAPBOX_TOKEN` — configured under **Settings → Secrets and variables → Actions**.
 
 ### Deploying Backend Changes to Cloudflare Workers
@@ -377,5 +380,5 @@ npm run deploy
 
 ## Author & License
 
-- **Author:** Seyed Hesamodin Mahdi ([@eamaster](https://github.com/eamaster) · [hesam.me](https://hesam.me))
+- **Author:** Seyed Hesamodin Mahdinejadsabet([@eamaster](https://github.com/eamaster) · [hesam.me](https://hesam.me))
 - **License:** Released under the [MIT License](https://opensource.org/licenses/MIT).

@@ -14,6 +14,12 @@ import {
     quantizeBounds,
 } from '../src/utils/trackUtils.js';
 import { buildFlightPopupHtml } from '../src/utils/popupBuilder.js';
+import {
+    fetchJson,
+    fetchApiWithFailover,
+    isTimeoutError,
+    isCallerAbortError,
+} from '../src/utils/apiClient.js';
 
 test('formatVerticalRate eliminates "0 m/s Descending" bug on near-zero cruise noise', () => {
     // -0.16 m/s (-32 fpm) previously rounded to "0 m/s" while reporting "Descending"
@@ -88,5 +94,55 @@ test('escapeHtml and buildFlightPopupHtml sanitize untrusted strings against XSS
 
     const q = quantizeBounds({ lat_min: 48.12, lon_min: 8.34, lat_max: 51.78, lon_max: 12.11 });
     assert.deepEqual(q, { lat_min: 48, lon_min: 8, lat_max: 52, lon_max: 12.5 });
+});
+
+test('apiClient isolates per-attempt timeouts from caller AbortController and fails over cleanly', async () => {
+    const callerController = new AbortController();
+    let failedOverTo = null;
+
+    const mockFetch = async (url, init) => {
+        if (!String(url).startsWith('https://edge.example')) {
+            // Simulate local proxy hanging until per-attempt timeout aborts it
+            return new Promise((_resolve, reject) => {
+                init.signal.addEventListener('abort', () => reject(init.signal.reason || new Error('timeout')), { once: true });
+            });
+        }
+        return {
+            ok: true,
+            status: 200,
+            json: async () => ({ flights: [{ icao24: '4bb0ec' }] }),
+        };
+    };
+
+    const data = await fetchApiWithFailover('/api/flights?lat_min=50', {
+        baseUrl: '',
+        fallbackBaseUrl: 'https://edge.example',
+        timeoutMs: 40,
+        signal: callerController.signal,
+        onFailover: (cloudUrl) => { failedOverTo = cloudUrl; },
+        fetchImpl: mockFetch,
+    });
+
+    // Caller signal must remain un-aborted so polling loop continues uninterrupted!
+    assert.equal(callerController.signal.aborted, false);
+    assert.equal(failedOverTo, 'https://edge.example');
+    assert.equal(data.flights.length, 1);
+
+    // Verify stalled body stream timeout is classified as timeout, not caller abort
+    await assert.rejects(
+        () => fetchJson('https://edge.example/slow-body', {
+            timeoutMs: 40,
+            signal: callerController.signal,
+            fetchImpl: async (_u, init) => ({
+                ok: true,
+                status: 200,
+                json: () => new Promise((_res, rej) => {
+                    init.signal.addEventListener('abort', () => rej(init.signal.reason), { once: true });
+                }),
+            }),
+        }),
+        (err) => isTimeoutError(err) && !isCallerAbortError(err, callerController.signal)
+    );
+    assert.equal(callerController.signal.aborted, false);
 });
 

@@ -56,18 +56,22 @@ test('flightUtils.parseAndNormalizeBbox supports local, regional, and world zoom
     assert.equal(world.bbox.isOverview, true);
 });
 
-test('flightUtils.computeAdsbQueryTiles stays strictly within subrequest cap across all zoom levels', () => {
+test('flightUtils.computeAdsbQueryTiles uses 1 wide-radius query for regional views and <=2 macro tiles globally', () => {
     const localPlan = flightUtils.computeAdsbQueryTiles(50, 52, 8, 11);
     assert.equal(localPlan.mode, 'local');
     assert.equal(localPlan.tiles.length, 1);
+    assert.ok(localPlan.tiles[0].radiusNm <= flightUtils.ADSB_LOL_MAX_RADIUS_NM);
 
+    // Continental Europe fits in 1 wide-radius query instead of 8 burst tiles (prevents HTTP 429)
     const regionalPlan = flightUtils.computeAdsbQueryTiles(38, 60, -8, 28);
     assert.equal(regionalPlan.mode, 'regional');
-    assert.ok(regionalPlan.tiles.length >= 2 && regionalPlan.tiles.length <= flightUtils.MAX_ADSB_TILES);
+    assert.equal(regionalPlan.tiles.length, 1);
+    assert.ok(regionalPlan.tiles[0].radiusNm > flightUtils.ADSB_LOL_MAX_RADIUS_NM);
+    assert.ok(regionalPlan.tiles[0].radiusNm <= flightUtils.ADSB_LOL_MAX_DIST_NM);
 
     const worldPlan = flightUtils.computeAdsbQueryTiles(-60, 75, -180, 180);
     assert.equal(worldPlan.mode, 'overview');
-    assert.ok(worldPlan.tiles.length >= 4 && worldPlan.tiles.length <= flightUtils.MAX_ADSB_TILES);
+    assert.ok(worldPlan.tiles.length >= 1 && worldPlan.tiles.length <= flightUtils.MAX_ADSB_TILES);
 });
 
 test('flightUtils.adsbLolToFlightObject enriches country, aircraft model, registration, and telemetry', () => {
@@ -192,5 +196,36 @@ test('flightService caches tiles, coalesces requests, trips OpenSky circuit on f
     assert.equal(searchRes.status, 200);
     assert.equal(searchRes.body.flights.length, 1);
     assert.equal(searchRes.body.flights[0].icao24, 'aabbef');
+});
+
+test('flightService aborts stalled JSON body streams within timeout budget and serves stale cache on 429', async () => {
+    const { BoundedTtlCache } = require('../lib/flightService');
+    const cache = new BoundedTtlCache(10, 5_000);
+    cache.set('k1', { ok: true }, -10, 5_000); // Fresh window expired, stale window still valid
+    assert.equal(cache.get('k1'), undefined);
+    assert.deepEqual(cache.getStale('k1'), { ok: true });
+
+    // Simulate upstream returning headers immediately while body stream stalls until AbortSignal fires
+    const stalledBodyFetch = async (_url, init) => ({
+        ok: true,
+        status: 200,
+        json: () => new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => reject(init.signal.reason || new Error('aborted')), { once: true });
+        }),
+    });
+
+    const service = createFlightService({
+        fetchImpl: stalledBodyFetch,
+        adsbTimeoutMs: 850,
+        preferAdsbPrimary: true,
+    });
+
+    const started = Date.now();
+    const res = await service.getFlights({ lat_min: '50', lon_min: '8', lat_max: '52', lon_max: '11' });
+    const elapsed = Date.now() - started;
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body._fallback, true);
+    assert.ok(elapsed < 2_500, `Expected stalled body stream to abort quickly, took ${elapsed}ms`);
 });
 

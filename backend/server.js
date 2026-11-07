@@ -16,9 +16,10 @@ const flightService = createFlightService({
         clientId: process.env.OPENSKY_CLIENT_ID || null,
         clientSecret: process.env.OPENSKY_CLIENT_SECRET || null,
     }),
-    openSkyTimeoutMs: 6_000,
-    adsbTimeoutMs: 8_000,
-    preferParallelRace: false,
+    openSkyTimeoutMs: 4_500,
+    adsbTimeoutMs: 6_500,
+    detailTimeoutMs: 4_500,
+    preferAdsbPrimary: false,
 });
 
 // Health & API discovery

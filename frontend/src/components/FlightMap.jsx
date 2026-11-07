@@ -2,10 +2,12 @@ import { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import mapboxgl from 'mapbox-gl';
 import {
     MAPBOX_TOKEN,
+    FALLBACK_API_URL,
     MAP_STYLE,
     DEFAULT_CENTER,
     DEFAULT_ZOOM,
     BOUNDS_DEBOUNCE_MS,
+    DETAIL_REQUEST_TIMEOUT_MS,
     ANIMATION_FRAME_INTERVAL_MS,
     MAX_EXTRAPOLATION_SECONDS,
     CORRECTION_BLEND_MS,
@@ -27,6 +29,7 @@ import {
     shortestAngleDelta,
     normalizeAngle,
 } from '../utils/trackUtils';
+import { fetchApiWithFailover, isCallerAbortError } from '../utils/apiClient';
 import { buildFlightPopupHtml } from '../utils/popupBuilder';
 import './FlightMap.css';
 
@@ -55,6 +58,7 @@ const FlightMap = ({
     const onSelectAircraftRef = useRef(onSelectAircraft);
 
     const currentPopup = useRef(null);
+    const detailAbortRef = useRef(null);
     const selectedFlightIcao = useRef(null);
     const selectedFlightInfoCache = useRef(null);
     const liveTrailCoordinates = useRef([]);
@@ -132,6 +136,12 @@ const FlightMap = ({
         const icao = normalizeIcao24(flight?.icao24);
         if (!icao || !map.current) return;
 
+        if (detailAbortRef.current) {
+            detailAbortRef.current.abort();
+        }
+        const detailController = new AbortController();
+        detailAbortRef.current = detailController;
+
         selectedFlightIcao.current = icao;
         selectedFlightInfoCache.current = null;
         apiTrailWaypointCount.current = 0;
@@ -168,6 +178,7 @@ const FlightMap = ({
 
         popup.on('close', () => {
             if (suppressPopupCloseClear.current) return;
+            detailAbortRef.current?.abort();
             selectedFlightIcao.current = null;
             selectedFlightInfoCache.current = null;
             liveTrailCoordinates.current = [];
@@ -177,19 +188,20 @@ const FlightMap = ({
         });
 
         try {
-            const base = apiBaseUrlRef.current || '';
-            const [flightInfoRes, trackRes] = await Promise.all([
-                fetch(`${base}/api/flight-info?icao24=${encodeURIComponent(icao)}`).catch(() => null),
-                fetch(`${base}/api/flight-track?icao24=${encodeURIComponent(icao)}`).catch(() => null),
+            const requestOptions = {
+                baseUrl: apiBaseUrlRef.current || '',
+                fallbackBaseUrl: FALLBACK_API_URL,
+                timeoutMs: DETAIL_REQUEST_TIMEOUT_MS,
+                signal: detailController.signal,
+            };
+
+            const [flightInfo, track] = await Promise.all([
+                fetchApiWithFailover(`/api/flight-info?icao24=${encodeURIComponent(icao)}`, requestOptions).catch(() => null),
+                fetchApiWithFailover(`/api/flight-track?icao24=${encodeURIComponent(icao)}`, requestOptions).catch(() => null),
             ]);
 
-            // Guard against race condition if user clicked another aircraft while awaiting
-            if (selectedFlightIcao.current !== icao) return;
-
-            const flightInfo = flightInfoRes?.ok ? await flightInfoRes.json().catch(() => null) : null;
-            const track = trackRes?.ok ? await trackRes.json().catch(() => null) : null;
-
-            if (selectedFlightIcao.current !== icao) return;
+            // Guard against race condition if user clicked another aircraft or closed popup while awaiting
+            if (detailController.signal.aborted || selectedFlightIcao.current !== icao) return;
 
             selectedFlightInfoCache.current = flightInfo;
             const trackPath = Array.isArray(track?.path) ? track.path : [];
@@ -222,7 +234,9 @@ const FlightMap = ({
                 );
             }
         } catch (err) {
-            console.error('[Popup] Failed to load extended flight details:', err);
+            if (!isCallerAbortError(err, detailController.signal)) {
+                console.error('[Popup] Failed to load extended flight details:', err);
+            }
         }
     }, [clearTrailOnMap, setFlightTrailOnMap]);
 

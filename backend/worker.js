@@ -31,9 +31,10 @@ const flightService = createFlightService({
         clientId: activeEnv?.OPENSKY_CLIENT_ID || null,
         clientSecret: activeEnv?.OPENSKY_CLIENT_SECRET || null,
     }),
-    openSkyTimeoutMs: 3_500,
-    adsbTimeoutMs: 8_000,
-    preferParallelRace: true,
+    openSkyTimeoutMs: 3_000,
+    adsbTimeoutMs: 6_500,
+    detailTimeoutMs: 4_500,
+    preferAdsbPrimary: true,
 });
 
 /**
@@ -114,7 +115,7 @@ export default {
                 lat_max: url.searchParams.get('lat_max'),
                 lon_max: url.searchParams.get('lon_max'),
             });
-            if (result.status === 200 && !result.body?._fallback) {
+            if (result.status === 200 && !result.body?._fallback && !result.body?._stale) {
                 cacheControl = 'public, max-age=8, s-maxage=10, stale-while-revalidate=15';
             }
         } else if (url.pathname === '/api/search') {

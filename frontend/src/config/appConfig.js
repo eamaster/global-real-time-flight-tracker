@@ -30,9 +30,15 @@ export const DEFAULT_ZOOM = 5;
 
 export const OVERVIEW_BBOX_THRESHOLD_DEG = 80;
 
-// Polling & debounce intervals (tuned to stay well below Cloudflare & upstream rate limits)
+// Polling, timeout & retry constants (single source of truth across UI & API client)
 export const FETCH_INTERVAL_MS = 15_000;
 export const BOUNDS_DEBOUNCE_MS = 500;
+export const FLIGHTS_REQUEST_TIMEOUT_MS = 18_000;
+export const SEARCH_REQUEST_TIMEOUT_MS = 10_000;
+export const DETAIL_REQUEST_TIMEOUT_MS = 8_000;
+export const MAX_FETCH_RETRIES = 2;
+export const RETRY_BASE_DELAY_MS = 1_500;
+export const TRANSIENT_TOAST_DURATION_MS = 4_500;
 
 // Dead-reckoning & smooth blending constants
 export const ANIMATION_FRAME_INTERVAL_MS = 50; // 20 Hz GeoJSON updates — smooth motion, low Worker load
