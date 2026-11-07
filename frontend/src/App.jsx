@@ -1,430 +1,451 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import axios from 'axios';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import TopNav from './components/TopNav';
 import FlightMap from './components/FlightMap';
 import {
+    AlertTriangleIcon,
+    InfoCircleIcon,
+    GlobeIcon,
+    CloseIcon,
+    RefreshIcon,
+} from './components/Icons';
+import {
     API_URL,
+    FALLBACK_API_URL,
     MAPBOX_TOKEN,
-    MAX_BBOX_DEGREES,
-    MIN_ALTITUDE_M,
-    MIN_SPEED_MPS,
-    MAX_POSITION_AGE_SECONDS,
+    OVERVIEW_BBOX_THRESHOLD_DEG,
     FETCH_INTERVAL_MS,
 } from './config/appConfig';
+import { quantizeBounds, normalizeIcao24 } from './utils/trackUtils';
 import './App.css';
 
-// ---------------------------------------------------------------------------
-// Status enum for clear, exclusive UI states
-// ---------------------------------------------------------------------------
 const STATUS = {
-    IDLE:           'idle',
-    LOADING:        'loading',
-    SUCCESS:        'success',
-    EMPTY:          'empty',
-    TOO_WIDE:       'too_wide',
-    API_ERROR:      'api_error',
-    MISSING_TOKEN:  'missing_token',
-    MISSING_BACKEND:'missing_backend',
+    IDLE:          'idle',
+    LOADING:       'loading',
+    SUCCESS:       'success',
+    EMPTY:         'empty',
+    API_ERROR:     'api_error',
+    MISSING_TOKEN: 'missing_token',
 };
 
 const App = () => {
-    const [flights, setFlights]               = useState([]);
-    const [status, setStatus]                 = useState(STATUS.IDLE);
-    const [errorMessage, setErrorMessage]     = useState(null);
-    const [lastFetch, setLastFetch]           = useState(null);
+    const [flights, setFlights] = useState([]);
+    const [status, setStatus] = useState(() => (MAPBOX_TOKEN ? STATUS.IDLE : STATUS.MISSING_TOKEN));
+    const [banner, setBanner] = useState(null); // { type: 'error' | 'warning' | 'info', text: string, canRetry?: boolean }
+    const [lastFetch, setLastFetch] = useState(null);
+    const [sourceTimestampSec, setSourceTimestampSec] = useState(null);
+    const [coverageMode, setCoverageMode] = useState('local');
     const [validFlightCount, setValidFlightCount] = useState(0);
-    const [searchQuery, setSearchQuery]       = useState('');
     const [selectedAircraft, setSelectedAircraft] = useState(null);
-    const [retryCount, setRetryCount]         = useState(0);
-    const [isRetrying, setIsRetrying]         = useState(false);
-    // Diagnostic metadata from the last API response
-    const [lastMeta, setLastMeta]             = useState(null);
+    const [selectedLabel, setSelectedLabel] = useState(null);
+    const [isRefreshing, setIsRefreshing] = useState(false);
+    const [isSearchingGlobal, setIsSearchingGlobal] = useState(false);
+    const [activeApiUrl, setActiveApiUrl] = useState(API_URL);
 
+    const activeApiUrlRef = useRef(activeApiUrl);
     const abortControllerRef = useRef(null);
-    const lastBoundsRef      = useRef(null); // Use ref to avoid stale closure in fetchFlights
+    const pollTimerRef = useRef(null);
+    const retryTimerRef = useRef(null);
+    const toastTimerRef = useRef(null);
+    const lastBoundsRef = useRef(null);
+    const lastFetchEpochRef = useRef(0);
+    const retryCountRef = useRef(0);
+    const mapActionsRef = useRef(null);
 
-    // -------------------------------------------------------------------------
-    // Missing Mapbox token — detected immediately on load
-    // -------------------------------------------------------------------------
-    useEffect(() => {
-        if (!MAPBOX_TOKEN) {
-            setStatus(STATUS.MISSING_TOKEN);
-            setErrorMessage('VITE_MAPBOX_TOKEN is not set. Add it to frontend/.env.local.');
+    activeApiUrlRef.current = activeApiUrl;
+
+    const showTransientToast = useCallback((type, text, durationMs = 4500) => {
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        setBanner({ type, text, canRetry: false });
+        if (durationMs > 0) {
+            toastTimerRef.current = setTimeout(() => {
+                setBanner((prev) => (prev?.text === text ? null : prev));
+            }, durationMs);
         }
     }, []);
 
-    // -------------------------------------------------------------------------
-    // Valid flight count from FlightMap (via useEffect in FlightMap, not useMemo)
-    // -------------------------------------------------------------------------
+    const clearScheduledPoll = useCallback(() => {
+        if (pollTimerRef.current) {
+            clearTimeout(pollTimerRef.current);
+            pollTimerRef.current = null;
+        }
+    }, []);
+
+    const fetchFlights = useCallback(async ({ isRetry = false } = {}) => {
+        if (!MAPBOX_TOKEN) return;
+        const rawBounds = lastBoundsRef.current;
+        if (!rawBounds) return;
+        if (document.visibilityState === 'hidden') return;
+
+        clearScheduledPoll();
+
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+        }
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
+        setIsRefreshing(true);
+        setStatus((prev) => (prev === STATUS.IDLE ? STATUS.LOADING : prev));
+
+        const qBounds = quantizeBounds(rawBounds);
+        const queryStr = `?lat_min=${qBounds.lat_min}&lon_min=${qBounds.lon_min}&lat_max=${qBounds.lat_max}&lon_max=${qBounds.lon_max}`;
+
+        const requestFromBase = async (baseUrl) => {
+            const timeoutId = setTimeout(() => controller.abort(new Error('timeout')), 14_000);
+            try {
+                const res = await fetch(`${baseUrl}/api/flights${queryStr}`, {
+                    method: 'GET',
+                    headers: { Accept: 'application/json' },
+                    signal: controller.signal,
+                });
+                if (!res.ok) {
+                    let errPayload = null;
+                    try {
+                        errPayload = await res.json();
+                    } catch (_) {
+                        // Ignore non-JSON error body
+                    }
+                    const err = new Error(errPayload?.message || `HTTP ${res.status}`);
+                    err.httpStatus = res.status;
+                    throw err;
+                }
+                return await res.json();
+            } finally {
+                clearTimeout(timeoutId);
+            }
+        };
+
+        try {
+            let baseUrl = activeApiUrlRef.current;
+            let data;
+            try {
+                data = await requestFromBase(baseUrl);
+            } catch (primaryErr) {
+                if (controller.signal.aborted && primaryErr?.message !== 'timeout') {
+                    return;
+                }
+                // In local dev (empty API_URL), seamlessly fail over to Cloudflare Worker if localhost:3001 isn't running
+                const canFailoverToCloud = !baseUrl && FALLBACK_API_URL;
+                if (canFailoverToCloud && (!primaryErr.httpStatus || primaryErr.httpStatus >= 500)) {
+                    baseUrl = FALLBACK_API_URL;
+                    setActiveApiUrl(FALLBACK_API_URL);
+                    activeApiUrlRef.current = FALLBACK_API_URL;
+                    data = await requestFromBase(FALLBACK_API_URL);
+                    showTransientToast('info', 'Local server offline — connected to live Cloudflare API.', 5000);
+                } else {
+                    throw primaryErr;
+                }
+            }
+
+            if (controller.signal.aborted) return;
+
+            const incoming = Array.isArray(data?.flights) ? data.flights : [];
+            const sanitized = incoming.filter(
+                (f) => f && f.icao24 && Number.isFinite(f.latitude) && Number.isFinite(f.longitude)
+            );
+
+            const width = Math.abs(qBounds.lon_max - qBounds.lon_min);
+            const height = Math.abs(qBounds.lat_max - qBounds.lat_min);
+            const mode = data?._meta?.coverageMode ||
+                ((width > OVERVIEW_BBOX_THRESHOLD_DEG || height > OVERVIEW_BBOX_THRESHOLD_DEG) ? 'overview' : 'local');
+
+            setFlights(sanitized);
+            setCoverageMode(mode);
+            setSourceTimestampSec(data?._meta?.sourceTimestamp ?? Math.floor(Date.now() / 1000));
+            setLastFetch(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+            lastFetchEpochRef.current = Date.now();
+            retryCountRef.current = 0;
+
+            if (sanitized.length === 0) {
+                setStatus(STATUS.EMPTY);
+            } else {
+                setStatus(STATUS.SUCCESS);
+            }
+
+            if (data?._fallback) {
+                setBanner({
+                    type: 'warning',
+                    text: data._message || 'Live ADS-B feed temporarily unavailable — showing simulated flights.',
+                    canRetry: true,
+                });
+            } else {
+                setBanner((prev) => (prev?.canRetry ? null : prev));
+            }
+        } catch (err) {
+            if (controller.signal.aborted && err?.message !== 'timeout') return;
+
+            console.error('[Flights Fetch] Error:', err);
+            let msg = 'Unable to load live flight data.';
+            let shouldAutoRetry = false;
+
+            if (err.httpStatus === 413) {
+                msg = 'Viewport area is very wide — zoom in slightly to load dense local flights.';
+            } else if (err.httpStatus === 429) {
+                msg = 'Upstream rate limit reached. Waiting for next refresh window.';
+            } else if (err.httpStatus >= 500 || err?.message === 'timeout') {
+                msg = 'Flight feed timed out. Retrying automatically...';
+                shouldAutoRetry = true;
+            } else if (err?.message) {
+                msg = err.message;
+            }
+
+            setStatus(STATUS.API_ERROR);
+            setBanner({ type: 'error', text: msg, canRetry: true });
+
+            if (shouldAutoRetry && retryCountRef.current < 2 && !isRetry) {
+                const backoffMs = Math.pow(2, retryCountRef.current) * 1500;
+                retryCountRef.current += 1;
+                if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+                retryTimerRef.current = setTimeout(() => {
+                    fetchFlights({ isRetry: true });
+                }, backoffMs);
+            }
+        } finally {
+            setIsRefreshing(false);
+            if (!controller.signal.aborted && document.visibilityState !== 'hidden') {
+                clearScheduledPoll();
+                pollTimerRef.current = setTimeout(() => {
+                    fetchFlights();
+                }, FETCH_INTERVAL_MS);
+            }
+        }
+    }, [clearScheduledPoll, showTransientToast]);
+
+    // Pause polling when tab is hidden; refresh cleanly when returning to tab
+    useEffect(() => {
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'hidden') {
+                clearScheduledPoll();
+                abortControllerRef.current?.abort();
+            } else if (lastBoundsRef.current) {
+                const ageMs = Date.now() - lastFetchEpochRef.current;
+                if (ageMs >= FETCH_INTERVAL_MS - 2000) {
+                    fetchFlights();
+                } else {
+                    clearScheduledPoll();
+                    pollTimerRef.current = setTimeout(fetchFlights, FETCH_INTERVAL_MS - ageMs);
+                }
+            }
+        };
+
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+        return () => {
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
+            clearScheduledPoll();
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+            if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+            abortControllerRef.current?.abort();
+        };
+    }, [clearScheduledPoll, fetchFlights]);
+
+    const handleBoundsChange = useCallback((bounds) => {
+        lastBoundsRef.current = bounds;
+        retryCountRef.current = 0;
+        fetchFlights();
+    }, [fetchFlights]);
+
     const handleValidFlightCountChange = useCallback((count) => {
         setValidFlightCount(count);
     }, []);
 
-    // -------------------------------------------------------------------------
-    // Bounds change callback — called by FlightMap on load + moveend
-    // -------------------------------------------------------------------------
-    const handleBoundsChange = useCallback((bounds) => {
-        lastBoundsRef.current = bounds;
+    const handleSelectAircraftFromMap = useCallback((icao24, label = null) => {
+        setSelectedAircraft(icao24 ? normalizeIcao24(icao24) : null);
+        setSelectedLabel(label || icao24 || null);
     }, []);
 
-    // -------------------------------------------------------------------------
-    // Search
-    // -------------------------------------------------------------------------
-    const handleSearch = useCallback((e) => {
-        e.preventDefault();
-        const query = searchQuery.trim().toUpperCase();
-        if (!query) {
-            setSelectedAircraft(null);
-            return;
-        }
-        const matching = flights.find(f =>
-            f.icao24?.toUpperCase() === query ||
-            f.callsign?.trim().toUpperCase() === query
+    const handleSelectFlightObject = useCallback((flight) => {
+        if (!flight) return;
+        const icao = normalizeIcao24(flight.icao24);
+        setSelectedAircraft(icao);
+        setSelectedLabel(flight.callsign || icao?.toUpperCase() || null);
+        mapActionsRef.current?.focusFlight(flight);
+    }, []);
+
+    const handleClearSelection = useCallback(() => {
+        setSelectedAircraft(null);
+        setSelectedLabel(null);
+        mapActionsRef.current?.closePopup();
+    }, []);
+
+    const handleResetView = useCallback(() => {
+        setSelectedAircraft(null);
+        setSelectedLabel(null);
+        mapActionsRef.current?.resetView();
+    }, []);
+
+    // Search locally first, then query /api/search globally so ANY live aircraft on Earth can be found
+    const handleSearchSubmit = useCallback(async (rawQuery) => {
+        const q = rawQuery.trim().toUpperCase();
+        if (!q) return;
+
+        const localExact = flights.find(
+            (f) =>
+                (f.callsign || '').trim().toUpperCase() === q ||
+                (f.icao24 || '').trim().toUpperCase() === q ||
+                (f.registration || '').trim().toUpperCase() === q
         );
-        if (matching) {
-            setSelectedAircraft(matching.icao24);
-        } else {
-            setErrorMessage(`No flight found for "${query}"`);
-            setStatus(STATUS.API_ERROR);
-            setTimeout(() => {
-                setErrorMessage(null);
-                setStatus(prev => prev === STATUS.API_ERROR ? STATUS.SUCCESS : prev);
-            }, 3000);
-        }
-    }, [searchQuery, flights]);
 
-    // -------------------------------------------------------------------------
-    // Fetch flights
-    // -------------------------------------------------------------------------
-    const fetchFlights = useCallback(async (isRetry = false) => {
-        const bounds = lastBoundsRef.current;
-        if (!bounds) return;
-
-        const width  = Math.abs(bounds.lon_max - bounds.lon_min);
-        const height = Math.abs(bounds.lat_max - bounds.lat_min);
-
-        if (width > MAX_BBOX_DEGREES || height > MAX_BBOX_DEGREES) {
-            setStatus(STATUS.TOO_WIDE);
-            setErrorMessage(null);
+        if (localExact) {
+            handleSelectFlightObject(localExact);
             return;
         }
 
-        // Cancel any in-flight request
-        if (abortControllerRef.current) {
-            abortControllerRef.current.abort();
-        }
-        abortControllerRef.current = new AbortController();
-
-        setStatus(STATUS.LOADING);
-        setErrorMessage(null);
-
+        setIsSearchingGlobal(true);
         try {
-            const { lat_min, lon_min, lat_max, lon_max } = bounds;
-            const params = `?lat_min=${lat_min}&lon_min=${lon_min}&lat_max=${lat_max}&lon_max=${lon_max}`;
-            const url    = `${API_URL}/api/flights${params}`;
-
-            const response = await axios.get(url, {
-                signal:  abortControllerRef.current.signal,
-                timeout: 15_000,
+            const base = activeApiUrlRef.current || '';
+            const res = await fetch(`${base}/api/search?q=${encodeURIComponent(q)}`, {
+                headers: { Accept: 'application/json' },
             });
 
-            const data = response.data;
+            if (res.ok) {
+                const payload = await res.json();
+                const found = Array.isArray(payload?.flights) && payload.flights.length > 0
+                    ? payload.flights[0]
+                    : null;
 
-            if (data?.flights != null) {
-                // -----------------------------------------------------------
-                // Front-end filter — relaxed, matches server-side constants
-                // -----------------------------------------------------------
-                const now = Math.floor(Date.now() / 1000);
-
-                const validFlights = data.flights
-                    .filter(flight => {
-                        if (!flight?.icao24) return false;
-
-                        // Coordinate validity — 0 is valid, use Number.isFinite
-                        if (!Number.isFinite(flight.latitude) || !Number.isFinite(flight.longitude)) return false;
-
-                        // Airborne only
-                        if (flight.on_ground === true) return false;
-
-                        // Minimum altitude
-                        const alt = flight.baro_altitude ?? flight.geo_altitude ?? 0;
-                        if (alt < MIN_ALTITUDE_M) return false;
-
-                        // Position freshness — only filter when time_position is populated
-                        if (flight.time_position != null && (now - flight.time_position) > MAX_POSITION_AGE_SECONDS) return false;
-
-                        // Minimum speed — only when velocity is explicitly known
-                        if (flight.velocity !== null && flight.velocity < MIN_SPEED_MPS) return false;
-
-                        return true;
-                    })
-                    .map(flight => ({
-                        ...flight,
-                        heading: typeof flight.true_track === 'number' ? flight.true_track : 0,
-                    }));
-
-                setFlights(validFlights);
-                setRetryCount(0);
-                setLastFetch(new Date().toLocaleTimeString());
-                setLastMeta(data._meta || null);
-
-                if (validFlights.length === 0) {
-                    // Log diagnostics to console to help debugging
-                    if (data._meta) {
-                        console.info('[Flight Filter] No flights after filtering:', data._meta);
-                    }
-                    setStatus(STATUS.EMPTY);
-                } else {
-                    setStatus(STATUS.SUCCESS);
-                    setErrorMessage(null);
-                }
-
-                // Surface fallback notice — but never mix fake data with real
-                if (data._fallback) {
-                    const src = data._source || 'unknown';
-                    if (src === 'enhanced_sample') {
-                        setErrorMessage('⚠️ Demo data — OpenSky API unavailable. Showing simulated flights only.');
-                    } else {
-                        setErrorMessage(data._message || 'Showing fallback data.');
-                    }
+                if (found) {
+                    setFlights((prev) => {
+                        const exists = prev.some((p) => normalizeIcao24(p.icao24) === normalizeIcao24(found.icao24));
+                        return exists ? prev : [found, ...prev];
+                    });
+                    handleSelectFlightObject(found);
+                    return;
                 }
             }
-        } catch (err) {
-            if (err.name === 'CanceledError' || err.name === 'AbortError') return;
 
-            console.error('[Fetch] Error:', err);
-
-            let msg      = 'Error fetching flight data. Please retry.';
-            let newStatus = STATUS.API_ERROR;
-            let shouldRetry = false;
-
-            if (err.response) {
-                const { status: httpStatus, data: resData } = err.response;
-                if (httpStatus === 400)  msg = 'Invalid map bounds. Try panning.';
-                else if (httpStatus === 413) { msg = 'Area too large. Zoom in to see flights.'; newStatus = STATUS.TOO_WIDE; }
-                else if (httpStatus === 429) msg = 'OpenSky rate limit reached. Please wait 60 seconds.';
-                else if (httpStatus === 502 || httpStatus === 503) { msg = 'Backend temporarily unavailable. Retrying…'; shouldRetry = true; }
-                else if (httpStatus === 504) { msg = 'OpenSky API timed out. Retrying…'; shouldRetry = true; }
-                else if (httpStatus >= 500) { msg = `Server error (${httpStatus}). Retrying…`; shouldRetry = true; }
-                if (resData?.message) msg = resData.message;
-            } else if (err.code === 'ERR_NETWORK' || err.message?.includes('Network Error')) {
-                msg = 'Cannot reach the backend. Is the local server running on port 3001?';
-                newStatus = STATUS.MISSING_BACKEND;
-            } else if (err.code === 'ECONNABORTED' || err.message?.includes('timeout')) {
-                msg = 'Request timed out. Retrying…';
-                shouldRetry = true;
-            } else if (err.message) {
-                msg = err.message;
+            // Fallback to partial match in current viewport if global lookup returned empty
+            const localPartial = flights.find(
+                (f) =>
+                    (f.callsign || '').toUpperCase().includes(q) ||
+                    (f.airline || '').toUpperCase().includes(q)
+            );
+            if (localPartial) {
+                handleSelectFlightObject(localPartial);
+                return;
             }
 
-            setErrorMessage(msg);
-            setStatus(newStatus);
-
-            if (shouldRetry && retryCount < 3 && !isRetry) {
-                const delay = Math.pow(2, retryCount) * 1000;
-                setIsRetrying(true);
-                setTimeout(() => {
-                    setRetryCount(prev => prev + 1);
-                    setIsRetrying(false);
-                    fetchFlights(true);
-                }, delay);
-            }
+            showTransientToast('warning', `No active airborne flight found matching "${q}".`, 4000);
+        } catch (_) {
+            showTransientToast('warning', `Unable to search globally for "${q}" right now.`, 4000);
+        } finally {
+            setIsSearchingGlobal(false);
         }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [retryCount, isRetrying]);
+    }, [flights, handleSelectFlightObject, showTransientToast]);
 
-    // -------------------------------------------------------------------------
-    // Start fetching when bounds arrive; re-fetch on bounds change; poll
-    // -------------------------------------------------------------------------
-    useEffect(() => {
-        // handleBoundsChange populates lastBoundsRef; we trigger an initial fetch
-        // when FlightMap signals the first bounds via a custom event.
-        const handleBoundsEvent = (e) => {
-            lastBoundsRef.current = e.detail;
-            setRetryCount(0);
-        };
-        window.addEventListener('map-bounds-changed', handleBoundsEvent);
-        return () => window.removeEventListener('map-bounds-changed', handleBoundsEvent);
-    }, []);
-
-    useEffect(() => {
-        // Poll on a fixed interval; bounds check happens inside fetchFlights
-        const interval = setInterval(fetchFlights, FETCH_INTERVAL_MS);
-        return () => {
-            clearInterval(interval);
-            abortControllerRef.current?.abort();
-        };
-    }, [fetchFlights]);
-
-    // When bounds change, trigger an immediate fetch (debounced in FlightMap)
-    const triggerFetch = useCallback(() => {
-        setRetryCount(0);
-        setErrorMessage(null);
+    const handleManualRefresh = useCallback(() => {
+        retryCountRef.current = 0;
+        setBanner(null);
         fetchFlights();
     }, [fetchFlights]);
 
-    useEffect(() => {
-        const handler = () => triggerFetch();
-        window.addEventListener('map-bounds-changed', handler);
-        return () => window.removeEventListener('map-bounds-changed', handler);
-    }, [triggerFetch]);
-
-    // -------------------------------------------------------------------------
-    // Manual retry
-    // -------------------------------------------------------------------------
-    const handleRetry = useCallback(() => {
-        setRetryCount(0);
-        setErrorMessage(null);
-        fetchFlights();
-    }, [fetchFlights]);
-
-    const closeErrorBanner = useCallback(() => {
-        setErrorMessage(null);
-        if (status === STATUS.API_ERROR) setStatus(STATUS.SUCCESS);
-    }, [status]);
-
-    // -------------------------------------------------------------------------
-    // Status-derived UI flags
-    // -------------------------------------------------------------------------
-    const isTooWide      = status === STATUS.TOO_WIDE;
-    const isLoading      = status === STATUS.LOADING && flights.length === 0 && !isRetrying;
-    const isEmpty        = status === STATUS.EMPTY;
+    const isInitialLoading = status === STATUS.LOADING && flights.length === 0;
+    const isEmpty = status === STATUS.EMPTY && !banner;
     const hasMissingToken = status === STATUS.MISSING_TOKEN;
 
-    // -------------------------------------------------------------------------
-    // Render
-    // -------------------------------------------------------------------------
     return (
         <div className="App">
-            <header className="App-header">
-                <div className="header-top">
-                    <h1
-                        className="app-title-button"
-                        onClick={() => window.location.reload()}
-                        role="button"
-                        tabIndex={0}
-                        aria-label="Refresh and return to home"
-                        title="Refresh"
-                        onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                window.location.reload();
-                            }
-                        }}
-                    >
-                        Global Real-Time Flight Tracker
-                    </h1>
-                    <form onSubmit={handleSearch} className="search-form">
-                        <input
-                            type="text"
-                            placeholder="Search flight (e.g., UAL123 or abc123)"
-                            value={searchQuery}
-                            onChange={(e) => setSearchQuery(e.target.value)}
-                            className="search-input"
-                            aria-label="Search by callsign or ICAO24"
-                        />
-                        <button type="submit" className="search-button" aria-label="Search">🔍</button>
-                        {selectedAircraft && (
-                            <button
-                                type="button"
-                                onClick={() => { setSelectedAircraft(null); setSearchQuery(''); }}
-                                className="clear-button"
-                                title="Clear search"
-                                aria-label="Clear search"
-                            >
-                                ✕
-                            </button>
-                        )}
-                    </form>
-                </div>
-                {lastFetch && (
-                    <small style={{ opacity: 0.8, fontSize: '12px' }}>
-                        Last updated: {lastFetch} | Flights: {validFlightCount}
-                        {selectedAircraft && ` | Following: ${selectedAircraft.toUpperCase()}`}
-                    </small>
-                )}
-            </header>
+            <TopNav
+                flights={flights}
+                validFlightCount={validFlightCount}
+                lastFetch={lastFetch}
+                isRefreshing={isRefreshing}
+                isSearchingGlobal={isSearchingGlobal}
+                selectedAircraft={selectedAircraft}
+                selectedLabel={selectedLabel}
+                coverageMode={coverageMode}
+                onSelectFlight={handleSelectFlightObject}
+                onClearSelection={handleClearSelection}
+                onSearchSubmit={handleSearchSubmit}
+                onRefresh={handleManualRefresh}
+                onResetView={handleResetView}
+            />
 
             <main className="main-content">
-                {/* Missing Mapbox token */}
                 {hasMissingToken && (
-                    <div className="status-overlay">
-                        <div className="status-box status-error">
-                            <span className="status-icon">🔑</span>
-                            <div>
-                                <strong>Mapbox token missing</strong>
-                                <p>Add <code>VITE_MAPBOX_TOKEN=your_token</code> to <code>frontend/.env.local</code> and restart the dev server.</p>
-                                <p>Get a free token at <a href="https://account.mapbox.com/access-tokens/" target="_blank" rel="noreferrer" style={{color:'#7dd3fc'}}>account.mapbox.com</a></p>
+                    <div className="token-missing-overlay" role="alert">
+                        <div className="token-missing-card">
+                            <div className="token-missing-icon">
+                                <AlertTriangleIcon size={24} />
                             </div>
+                            <h2>Mapbox Access Token Required</h2>
+                            <p>
+                                Add <code>VITE_MAPBOX_TOKEN=your_token</code> to{' '}
+                                <code>frontend/.env.local</code> and restart the development server.
+                            </p>
+                            <a
+                                href="https://account.mapbox.com/access-tokens/"
+                                target="_blank"
+                                rel="noreferrer"
+                                className="token-link-btn"
+                            >
+                                Get a Mapbox Token
+                            </a>
                         </div>
                     </div>
                 )}
 
-                {/* Loading spinner */}
-                {isLoading && (
-                    <p className="loading-message">Loading flight data…</p>
-                )}
+                {/* Non-blocking status dock in top-left of map — never covers popups */}
+                <div className="map-status-dock" aria-live="polite">
+                    {isInitialLoading && (
+                        <div className="status-pill status-pill-info">
+                            <RefreshIcon size={14} spinning />
+                            <span>Scanning live airspace...</span>
+                        </div>
+                    )}
 
-                {/* Retrying */}
-                {isRetrying && (
-                    <p className="loading-message">Retrying… (Attempt {retryCount}/3)</p>
-                )}
+                    {coverageMode === 'overview' && validFlightCount > 0 && !banner && (
+                        <div className="status-pill status-pill-corridor">
+                            <GlobeIcon size={14} />
+                            <span>Global corridor view · Zoom in for full local density</span>
+                        </div>
+                    )}
 
-                {/* Area too wide */}
-                {isTooWide && (
-                    <p className="error-message">🔍 Zoom in to load flights — the current area exceeds {MAX_BBOX_DEGREES}°.</p>
-                )}
+                    {isEmpty && (
+                        <div className="status-pill status-pill-neutral">
+                            <InfoCircleIcon size={14} />
+                            <span>No airborne aircraft detected in this sector</span>
+                        </div>
+                    )}
 
-                {/* Zero flights (but API succeeded) */}
-                {isEmpty && !isTooWide && (
-                    <p className="loading-message" style={{color:'#fbbf24'}}>
-                        No flights found in this area.
-                        {lastMeta && (
-                            <> ({lastMeta.rawStateCount} raw → {lastMeta.filteredCount} after filters)</>
-                        )}
-                        {' '}Try another region or zoom in/out slightly.
-                    </p>
-                )}
-
-                {/* Error / backend missing banner */}
-                {errorMessage && (
-                    <div
-                        className="error-banner"
-                        aria-live="polite"
-                        role="alert"
-                    >
-                        <div className="error-content">
-                            <button
-                                className="close-button"
-                                onClick={closeErrorBanner}
-                                aria-label="Close error message"
-                                title="Close"
-                            >
-                                ×
-                            </button>
-                            <div className="error-icon">⚠️</div>
-                            <div className="error-text">{errorMessage}</div>
-                            {status === STATUS.API_ERROR && retryCount < 3 && (
+                    {banner && (
+                        <div className={`status-pill status-pill-${banner.type}`} role="alert">
+                            {banner.type === 'info' ? (
+                                <InfoCircleIcon size={15} />
+                            ) : (
+                                <AlertTriangleIcon size={15} />
+                            )}
+                            <span className="status-pill-text">{banner.text}</span>
+                            {banner.canRetry && (
                                 <button
-                                    onClick={handleRetry}
-                                    className="retry-button"
-                                    disabled={isRetrying}
-                                    aria-label="Retry fetching flight data"
+                                    type="button"
+                                    className="status-retry-btn"
+                                    onClick={handleManualRefresh}
+                                    disabled={isRefreshing}
                                 >
-                                    {isRetrying ? (
-                                        <><span className="spinner" />Retrying…</>
-                                    ) : (
-                                        'Retry'
-                                    )}
+                                    Retry
                                 </button>
                             )}
+                            <button
+                                type="button"
+                                className="status-dismiss-btn"
+                                onClick={() => setBanner(null)}
+                                aria-label="Dismiss notification"
+                            >
+                                <CloseIcon size={13} />
+                            </button>
                         </div>
-                    </div>
-                )}
+                    )}
+                </div>
 
                 <FlightMap
                     flights={flights}
-                    onValidFlightCountChange={handleValidFlightCountChange}
+                    apiBaseUrl={activeApiUrl}
+                    sourceTimestampSec={sourceTimestampSec}
                     selectedAircraft={selectedAircraft}
+                    onSelectAircraft={handleSelectAircraftFromMap}
+                    onBoundsChange={handleBoundsChange}
+                    onValidFlightCountChange={handleValidFlightCountChange}
+                    mapActionsRef={mapActionsRef}
                 />
             </main>
         </div>

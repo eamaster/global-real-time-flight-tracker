@@ -1,0 +1,92 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+    escapeHtml,
+    normalizeIcao24,
+    normalizeAngle,
+    shortestAngleDelta,
+    trackToSymbolRotation,
+    computeBearing,
+    extrapolatePosition,
+    formatVerticalRate,
+    getCompassDirection,
+    quantizeBounds,
+} from '../src/utils/trackUtils.js';
+import { buildFlightPopupHtml } from '../src/utils/popupBuilder.js';
+
+test('formatVerticalRate eliminates "0 m/s Descending" bug on near-zero cruise noise', () => {
+    // -0.16 m/s (-32 fpm) previously rounded to "0 m/s" while reporting "Descending"
+    const nearZeroNegative = formatVerticalRate({ vertical_rate: -0.16256 });
+    assert.equal(nearZeroNegative.status, 'Level');
+    assert.equal(nearZeroNegative.trend, 'level');
+
+    // Exact 0 m/s previously printed "N/A" due to falsy check
+    const exactZero = formatVerticalRate({ vertical_rate: 0 });
+    assert.equal(exactZero.status, 'Level');
+    assert.equal(exactZero.trend, 'level');
+
+    // Genuine climb and descent
+    const climb = formatVerticalRate({ vertical_rate: 7.5 });
+    assert.equal(climb.status, 'Climbing');
+    assert.equal(climb.trend, 'up');
+
+    const descent = formatVerticalRate({ vertical_rate: -6.2 });
+    assert.equal(descent.status, 'Descending');
+    assert.equal(descent.trend, 'down');
+});
+
+test('direction, compass, and symbol rotation math handle wraparound & negative angles accurately', () => {
+    assert.equal(normalizeAngle(-10), 350);
+    assert.equal(normalizeAngle(370), 10);
+    assert.equal(getCompassDirection(0), 'N');
+    assert.equal(getCompassDirection(13), 'NNE');
+    assert.equal(getCompassDirection(-5), 'N');
+    assert.equal(getCompassDirection(270), 'W');
+
+    // U+2708 points East (90°), so North (0°) rotates -90°, East (90°) rotates 0°
+    assert.equal(trackToSymbolRotation(0), -90);
+    assert.equal(trackToSymbolRotation(90), 0);
+    assert.equal(trackToSymbolRotation(180), 90);
+    assert.equal(shortestAngleDelta(350, 10), 20);
+    assert.equal(shortestAngleDelta(10, 350), -20);
+});
+
+test('spherical dead-reckoning extrapolates position along true course and wraps antimeridian', () => {
+    // Due North at 250 m/s for 10 seconds (~2.5 km north, longitude unchanged)
+    const north = extrapolatePosition(50.0, 10.0, 250, 0, 10, 0);
+    assert.ok(north.latitude > 50.02 && north.latitude < 50.03);
+    assert.ok(Math.abs(north.longitude - 10.0) < 0.0001);
+
+    // Crossing 180° Eastbound wraps cleanly to negative longitude around -179.9x
+    const dateline = extrapolatePosition(0.0, 179.99, 250, 90, 15, 0);
+    assert.ok(dateline.longitude < 0 && dateline.longitude > -180);
+
+    // Forward azimuth bearing Eastbound is ~90°
+    const brg = computeBearing(50.0, 10.0, 50.0, 10.2);
+    assert.ok(brg !== null && Math.abs(brg - 90) < 1);
+});
+
+test('escapeHtml and buildFlightPopupHtml sanitize untrusted strings against XSS', () => {
+    assert.equal(escapeHtml('<img src=x onerror=alert(1)>'), '&lt;img src=x onerror=alert(1)&gt;');
+    assert.equal(normalizeIcao24('invalid'), null);
+    assert.equal(normalizeIcao24('4bb0ec'), '4bb0ec');
+
+    const html = buildFlightPopupHtml({
+        icao24: '4bb0ec',
+        callsign: '<script>xss()</script>',
+        origin_country: 'Turkey',
+        altitude_ft: 35000,
+        speed_kts: 470,
+        true_track: 275,
+        vertical_rate: 0,
+        position_source: 0,
+    });
+    assert.ok(!html.includes('<script>'));
+    assert.ok(html.includes('&lt;script&gt;'));
+    assert.ok(html.includes('Level'));
+
+    const q = quantizeBounds({ lat_min: 48.12, lon_min: 8.34, lat_max: 51.78, lon_max: 12.11 });
+    assert.deepEqual(q, { lat_min: 48, lon_min: 8, lat_max: 52, lon_max: 12.5 });
+});
+

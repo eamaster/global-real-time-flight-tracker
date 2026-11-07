@@ -1,61 +1,43 @@
 # Global Real-Time Flight Tracker
 
-A web application to track flights in real time on an interactive Mapbox map. Data comes from the [OpenSky Network](https://opensky-network.org/) API locally, and from OpenSky plus [adsb.lol](https://api.adsb.lol/docs) in production on Cloudflare Workers.
+A real-time aviation radar web application built with React, Vite, and Mapbox GL JS, powered by a unified Express + Cloudflare Workers backend integrating [OpenSky Network](https://opensky-network.org/) and [adsb.lol](https://api.adsb.lol/docs) live ADS-B telemetry.
 
-**Live site:** [https://hesam.me/global-real-time-flight-tracker/](https://hesam.me/global-real-time-flight-tracker/)  
+**Live Site:** https://hesam.me/global-real-time-flight-tracker/  
 **Production API:** `https://global-flight-tracker-api.smah0085.workers.dev`
 
 ---
 
-## Features
+## Key Features
 
-- **Real-time flight tracking** — Thousands of aircraft on an interactive world map
-- **Smooth animation** — Interpolated movement at 60 FPS
-- **Search** — By callsign (e.g. `UAL123`) or ICAO24 hex code
-- **Flight popups** — Altitude, speed, heading, vertical rate, route info, and tracks
-- **Smart filtering** — Airborne only, minimum altitude/speed, stale positions removed, 80° bbox limit
-- **Auto-refresh** — Polls every 15 seconds; debounced refetch on pan/zoom
+- **Full-Zoom Coverage (Local, Regional & Global Corridors)** — Multi-tile quantized ADS-B coverage seamlessly scales from single-airport views to continental airspaces and worldwide aviation corridors without HTTP 413 errors or Cloudflare subrequest exhaustion.
+- **Spherical Dead-Reckoning Movement** — Aircraft extrapolate along great-circle courses in real time using ground speed, true track, and turn rate with quadratic correction blending on poll updates.
+- **Accurate Telemetry & Enrichment** — Resolves registration country from ICAO 24-bit hex allocations and tail prefixes, decodes aircraft models (e.g. `Airbus A350-900`, `Boeing 777-200LR`) and airline callsigns, and applies a level-flight deadband (`±100 ft/min`) to vertical rate indicators.
+- **Instant & Global Flight Search** — Live autocomplete across visible traffic plus worldwide `/api/search` lookup by callsign, ICAO24 hex, or tail registration (`/` shortcut to focus).
+- **Cloudflare Edge & Upstream Rate Protection** — Quantized viewport coordinates, Cloudflare Edge Cache (`caches.default`), isolate-level TTL caches, singleflight request coalescing, OpenSky edge circuit-breaking, and automatic background-tab poll suspension.
 
 ---
 
 ## Tech Stack
 
-| Layer | Local | Production |
-|-------|-------|------------|
-| Frontend | React, Vite, Mapbox GL JS | GitHub Pages |
-| Backend | Express (`server.js`) | Cloudflare Worker (`worker.js`) |
-| Flight data | OpenSky Network | OpenSky + adsb.lol fallback |
-
----
-
-## Prerequisites
-
-1. **OpenSky Network credentials** — [opensky-network.org](https://opensky-network.org/) → My OpenSky → API Access → create an application
-2. **Mapbox access token** — [account.mapbox.com/access-tokens/](https://account.mapbox.com/access-tokens/)
-3. **Cloudflare account** — For backend deployment ([dash.cloudflare.com](https://dash.cloudflare.com/))
-4. **GitHub account** — For frontend deployment via GitHub Actions
+| Layer | Local Development | Production |
+|-------|-------------------|------------|
+| Frontend | React 18, Vite 5, Mapbox GL JS v3 | GitHub Pages (GitHub Actions CI/CD) |
+| Backend | Node.js / Express (`backend/server.js`) | Cloudflare Workers (`backend/worker.js`) |
+| Shared Core | `backend/lib/*` (`flightService`, `flightUtils`, `openskyApi`, `icaoCountry`) | Identical shared modules bundled by Wrangler |
+| Data Feeds | OpenSky OAuth2 + `adsb.lol` automatic failover | `adsb.lol` multi-tile + OpenSky race with circuit breaker |
 
 ---
 
 ## Local Development
 
-Use two terminals — one for the backend, one for the frontend.
-
-### 1. Clone and install
-
-```bash
-git clone https://github.com/eamaster/global-real-time-flight-tracker.git
-cd global-real-time-flight-tracker
-```
-
-### 2. Backend
+### 1. Backend (`http://localhost:3001`)
 
 ```bash
 cd backend
 npm install
 ```
 
-Create `backend/.env` (never commit — already in `.gitignore`):
+Create `backend/.env` (excluded from Git via `.gitignore`):
 
 ```env
 PORT=3001
@@ -63,57 +45,51 @@ OPENSKY_CLIENT_ID=your_opensky_client_id
 OPENSKY_CLIENT_SECRET=your_opensky_client_secret
 ```
 
-Start the server:
+Start the local API server:
 
 ```bash
-npm run dev    # auto-restart on changes (Node 18+)
-# or
-npm start
+npm run dev
 ```
 
-Backend runs at **http://localhost:3001**
-
-Verify:
-
-```bash
-curl "http://localhost:3001/"
-curl "http://localhost:3001/api/flights?lat_min=45&lon_min=5&lat_max=55&lon_max=15"
-```
-
-### 3. Frontend
+### 2. Frontend (`http://localhost:5173`)
 
 ```bash
 cd frontend
 npm install
 ```
 
-Create `frontend/.env.local` (never commit):
+Create `frontend/.env.local` (excluded from Git via `.gitignore`):
 
 ```env
 VITE_MAPBOX_TOKEN=your_mapbox_token_here
-
-# Leave empty — Vite proxies /api/* → http://localhost:3001
 VITE_API_URL=
-
 VITE_BASE_PATH=/
 ```
 
-Start the dev server:
+Start Vite:
 
 ```bash
 npm run dev
 ```
 
-Open **http://localhost:5173**
+> If `localhost:3001` is not running during local frontend development, the app automatically fails over to the live Cloudflare Worker API (`https://global-flight-tracker-api.smah0085.workers.dev`).
 
-### Expected behaviour on localhost
+---
 
-- Map loads centred on Europe (zoom 5)
-- Flights appear within a few seconds when OpenSky has coverage
-- Panning/zooming triggers a new fetch on `moveend`
-- Viewport wider than 80° shows *"Zoom in to load flights"*
-- Backend offline → *"Cannot reach the backend"* banner
-- Missing Mapbox token → map stays blank with setup instructions
+## Testing, Linting & Verification
+
+```bash
+# Backend unit & service tests + Cloudflare Worker bundle verification
+cd backend
+npm test
+npm run check:worker
+
+# Frontend ESLint (0 warnings) + kinematics/formatter unit tests + production build
+cd frontend
+npm run lint
+npm test
+npm run build
+```
 
 ---
 
@@ -121,166 +97,38 @@ Open **http://localhost:5173**
 
 ### Backend — Cloudflare Workers
 
-1. **Install and log in to Wrangler**
-
-   ```bash
-   npm install -g wrangler
-   wrangler login
-   ```
-
-2. **Set OpenSky secrets** (recommended — higher rate limits; use **Secrets**, not plain vars):
-
-   ```bash
-   cd backend
-   npx wrangler secret put OPENSKY_CLIENT_ID
-   npx wrangler secret put OPENSKY_CLIENT_SECRET
-   ```
-
-   Or in the Cloudflare dashboard: **Workers & Pages → global-flight-tracker-api → Settings → Variables and Secrets**.
-
-3. **Deploy**
-
-   ```bash
-   cd backend
-   npm install
-   npm run deploy
-   ```
-
-   Worker URL: `https://global-flight-tracker-api.smah0085.workers.dev`
-
-4. **Verify**
-
-   ```bash
-   curl "https://global-flight-tracker-api.smah0085.workers.dev/"
-   curl "https://global-flight-tracker-api.smah0085.workers.dev/api/flights?lat_min=45&lon_min=5&lat_max=55&lon_max=15"
-   ```
-
-   Real data: `"_source":"adsb_lol"` or OpenSky hex IDs (e.g. `39e699`). Demo data: `"_source":"enhanced_sample"` with `SAMPLE001`-style IDs.
-
-   Diagnostics: `GET /api/diagnostics` — reports OpenSky vs adsb.lol reachability from the worker.
-
-#### Why adsb.lol in production?
-
-OpenSky (`opensky-network.org` and its auth server) often **times out from Cloudflare Workers edge**. The worker queries OpenSky and adsb.lol **in parallel** and uses whichever responds first. Local dev still uses OpenSky directly via Express.
-
----
+```bash
+cd backend
+npx wrangler secret put OPENSKY_CLIENT_ID
+npx wrangler secret put OPENSKY_CLIENT_SECRET
+npm run deploy
+```
 
 ### Frontend — GitHub Pages
 
-1. **Enable Pages** — Repository **Settings → Pages → Source: GitHub Actions**
+Configured in `.github/workflows/deploy.yml`:
+1. Runs backend tests and `wrangler deploy --dry-run`.
+2. Runs frontend `npm run lint` (`--max-warnings 0`), unit tests, and `npm run build`.
+3. Deploys `frontend/dist` to GitHub Pages on pushes to `main`.
 
-2. **Add GitHub secret** — **Settings → Secrets and variables → Actions**:
-   - `VITE_MAPBOX_TOKEN` — your Mapbox token
-
-   The worker URL and base path are set in `.github/workflows/deploy.yml`:
-
-   ```yaml
-   VITE_API_URL: https://global-flight-tracker-api.smah0085.workers.dev
-   VITE_BASE_PATH: /global-real-time-flight-tracker/
-   ```
-
-3. **Deploy** — Push to `main` or run the workflow manually. The site is served from `frontend/dist` with a `.nojekyll` file and optional `CNAME`.
-
-4. **Custom domain (optional)** — Add `frontend/public/CNAME`, configure DNS, enable HTTPS in Pages settings.
-
----
-
-## Environment Variables
-
-| Variable | Where | Purpose |
-|----------|-------|---------|
-| `OPENSKY_CLIENT_ID` | `backend/.env`, Cloudflare secret | OpenSky OAuth2 |
-| `OPENSKY_CLIENT_SECRET` | `backend/.env`, Cloudflare secret | OpenSky OAuth2 |
-| `VITE_MAPBOX_TOKEN` | `frontend/.env.local`, GitHub secret | Mapbox GL JS |
-| `VITE_API_URL` | `frontend/.env.local` (prod: workflow) | Backend base URL; empty locally for Vite proxy |
-| `VITE_BASE_PATH` | `frontend/.env.local` (prod: workflow) | `/` locally; `/global-real-time-flight-tracker/` on GitHub Pages |
+Required GitHub Actions repository secret:
+- `VITE_MAPBOX_TOKEN`
 
 ---
 
 ## API Endpoints
 
-Both `backend/server.js` (local) and `backend/worker.js` (production) expose the same routes. CORS is enabled on the worker.
-
 | Endpoint | Description |
 |----------|-------------|
-| `GET /` | Health / API info |
-| `GET /api/flights?lat_min&lon_min&lat_max&lon_max` | Real-time flights in bounding box |
-| `GET /api/flight-track?icao24=<hex>` | Live trajectory (`time=0` on OpenSky) |
-| `GET /api/flight-info?icao24=<hex>` | Recent departure/arrival record |
-| `GET /api/diagnostics` | Worker only — upstream connectivity check |
-
-Responses include `_meta` with filter/rejection counts. Fallback responses set `_source` to `adsb_lol` or `enhanced_sample`.
-
----
-
-## Project Structure
-
-```
-global-real-time-flight-tracker/
-├── backend/
-│   ├── server.js           # Express (local dev)
-│   ├── worker.js           # Cloudflare Worker (production)
-│   ├── lib/flightUtils.js  # Shared filtering & transforms
-│   ├── wrangler.toml
-│   └── package.json
-├── frontend/
-│   ├── src/
-│   │   ├── components/FlightMap.jsx
-│   │   ├── config/appConfig.js
-│   │   ├── App.jsx
-│   │   └── main.jsx
-│   └── package.json
-├── .github/workflows/deploy.yml
-└── README.md
-```
-
----
-
-## Troubleshooting
-
-### Demo / sample flights on production
-
-If the live site shows `SAMPLE001`-style flights or a demo-data banner:
-
-1. Hard-refresh the browser (Ctrl+Shift+R)
-2. Confirm the API returns real data (see curl commands above)
-3. Check `/api/diagnostics` — OpenSky may timeout; adsb.lol should show `"ok":true`
-4. Redeploy the worker if needed: `cd backend && npm run deploy`
-
-### Map loads but no flights
-
-| Symptom | Cause | Fix |
-|---------|-------|-----|
-| "Zoom in to load flights" | Viewport > 80° | Zoom in |
-| Zero flights, no message | Backend not running | `npm run dev` in `backend/` |
-| Zero flights, count shown | All filtered out | Check Network tab → `api/flights` → `_meta.rejections` |
-| Flights disappear | Stale positions (> 5 min) | Normal; wait for next poll |
-
-### Other issues
-
-- **Blank map** — Set `VITE_MAPBOX_TOKEN` in `frontend/.env.local` and restart Vite
-- **CORS / cannot reach backend (local)** — Ensure backend is on port 3001; Vite proxies `/api`
-- **OpenSky 429** — Add OAuth credentials; anonymous limit is ~10 req/min
-- **413 / area too large** — Zoom in (max bbox 80°×80°)
-- **502 / timeouts** — OpenSky may be slow; production falls back to adsb.lol automatically
-
-### Logs
-
-- **Cloudflare:** Dashboard → Workers & Pages → global-flight-tracker-api → Logs
-- **GitHub Actions:** Repository → Actions tab
-- **Local:** Terminal output for both servers; browser DevTools → Network → `api/flights`
-
----
-
-## Contributing
-
-1. Fork the repository  
-2. Create a feature branch  
-3. Test locally (backend + frontend)  
-4. Open a pull request  
+| `GET /` | Service health and endpoint directory |
+| `GET /api/flights?lat_min&lon_min&lat_max&lon_max` | Real-time airborne flights for any viewport zoom |
+| `GET /api/search?q=<callsign\|icao24\|reg>` | Worldwide live aircraft lookup |
+| `GET /api/flight-info?icao24=<hex>` | Departure/arrival route + live aircraft registration & model |
+| `GET /api/flight-track?icao24=<hex>` | Historical & live trajectory waypoints |
+| `GET /api/diagnostics` | Upstream provider & circuit-breaker diagnostics |
 
 ---
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License.

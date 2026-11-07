@@ -1,12 +1,13 @@
 {
   "name": "flight-tracker-frontend",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint . --ext js,jsx --report-unused-disable-directives --max-warnings 0",
+    "test": "node --test test/trackUtils.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

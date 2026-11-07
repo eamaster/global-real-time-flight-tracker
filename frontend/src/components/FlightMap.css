@@ -1,100 +1,282 @@
-/* High-performance airplane markers using Mapbox symbol layer */
+.flight-map-wrapper {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
 
-/* Optimized map container */
 .map-container {
-    /* Ensure smooth rendering */
-    will-change: contents;
+  width: 100%;
+  height: 100%;
 }
 
-/* Flight popup styling */
+.mapboxgl-canvas {
+  outline: none;
+}
+
+/* ==========================================================================
+   Aviation Telemetry Popup Card
+   ========================================================================== */
+.aviation-mapbox-popup.mapboxgl-popup {
+  max-width: 340px !important;
+  z-index: 850;
+}
+
+.aviation-mapbox-popup .mapboxgl-popup-content {
+  padding: 14px 15px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.96);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  box-shadow: 0 14px 34px rgba(2, 6, 23, 0.65);
+  color: #f8fafc;
+  font-family: var(--font-sans);
+}
+
+.aviation-mapbox-popup.mapboxgl-popup-anchor-bottom .mapboxgl-popup-tip {
+  border-top-color: rgba(15, 23, 42, 0.96);
+}
+
+.aviation-mapbox-popup.mapboxgl-popup-anchor-top .mapboxgl-popup-tip {
+  border-bottom-color: rgba(15, 23, 42, 0.96);
+}
+
+.aviation-mapbox-popup.mapboxgl-popup-anchor-left .mapboxgl-popup-tip {
+  border-right-color: rgba(15, 23, 42, 0.96);
+}
+
+.aviation-mapbox-popup.mapboxgl-popup-anchor-right .mapboxgl-popup-tip {
+  border-left-color: rgba(15, 23, 42, 0.96);
+}
+
+.aviation-mapbox-popup .mapboxgl-popup-close-button {
+  top: 8px;
+  right: 8px;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: #94a3b8;
+  font-size: 18px;
+  line-height: 22px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.aviation-mapbox-popup .mapboxgl-popup-close-button:hover {
+  background: rgba(148, 163, 184, 0.16);
+  color: #f8fafc;
+}
+
 .flight-popup {
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    font-size: 14px;
-    line-height: 1.4;
+  font-size: 12.5px;
+  line-height: 1.4;
+  min-width: 255px;
 }
 
-.flight-popup h3 {
-    margin: 0 0 8px 0;
-    color: #2c3e50;
-    font-size: 16px;
-    font-weight: 600;
+.popup-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-right: 20px;
+  margin-bottom: 6px;
 }
 
-.flight-popup p {
-    margin: 4px 0;
-    color: #34495e;
+.popup-title-group {
+  display: flex;
+  flex-direction: column;
 }
 
-/* Highlighted heading information */
-.flight-popup .heading-highlight {
-    background-color: rgba(74, 144, 226, 0.1);
-    padding: 6px 10px;
-    border-radius: 4px;
-    margin: 8px 0;
-    border-left: 3px solid #4A90E2;
-    font-weight: bold;
-    color: #2c3e50;
+.popup-callsign {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-/* Fallback for DOM-based markers if needed */
-.plane {
-    display: inline-block;
-    font-size: 20px;
-    transition: transform 250ms linear;
-    pointer-events: auto;
-    cursor: pointer;
-    transform-origin: 50% 50%;
-    /* Clean emoji rendering */
-    font-family: 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', 'Segoe UI Symbol', sans-serif;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    user-select: none;
-    -webkit-user-select: none;
-    -moz-user-select: none;
-    -ms-user-select: none;
-    /* Performance optimizations */
-    will-change: transform;
-    backface-visibility: hidden;
-    /* NO shadows or halos */
-    text-shadow: none;
-    box-shadow: none;
-    filter: none;
-    outline: none;
+.popup-airline {
+  font-size: 11.5px;
+  color: #38bdf8;
+  font-weight: 500;
 }
 
-.plane:hover {
-    opacity: 0.8;
+.popup-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
 }
 
-/* Enhanced popup styling */
-.loading-info {
-    color: #FFA726;
-    font-style: italic;
-    animation: pulse 1.5s ease-in-out infinite;
+.popup-chip {
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-.info-note {
-    color: #64B5F6;
-    font-style: italic;
-    font-size: 13px;
+.popup-chip-accent {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
 }
 
-.success-note {
-    color: #4CAF50;
-    font-weight: bold;
-    font-size: 13px;
+.popup-aircraft-model {
+  font-size: 12px;
+  color: #cbd5e1;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
 }
 
-.route-info {
-    background: linear-gradient(135deg, #4CAF50 0%, #45a049 100%);
-    color: white;
-    padding: 8px 12px;
-    border-radius: 4px;
-    margin: 8px 0 !important;
-    font-size: 14px;
+.popup-route-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.2), rgba(16, 185, 129, 0.18));
+  border: 1px solid rgba(56, 189, 248, 0.3);
 }
 
-@keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.5; }
+.popup-route-airports {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.popup-route-meta {
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.popup-route-subtle {
+  font-size: 11.5px;
+  color: #94a3b8;
+  margin-bottom: 8px;
+}
+
+.popup-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.popup-cell {
+  display: flex;
+  flex-direction: column;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.7);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.popup-label {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+  margin-bottom: 2px;
+}
+
+.popup-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f8fafc;
+  font-variant-numeric: tabular-nums;
+}
+
+.popup-sub {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin-top: 1px;
+  font-variant-numeric: tabular-nums;
+}
+
+.popup-inline-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.popup-trend-up,
+.trend-up {
+  color: #34d399;
+}
+
+.popup-trend-down,
+.trend-down {
+  color: #fbbf24;
+}
+
+.popup-trend-level,
+.trend-level {
+  color: #94a3b8;
+}
+
+.popup-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 10px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.popup-meta-row strong {
+  color: #94a3b8;
+  font-weight: 500;
+}
+
+.sqk-alert {
+  color: #f87171;
+  font-weight: 700;
+}
+
+.trail-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.trail-active {
+  background: rgba(52, 211, 153, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  color: #6ee7b7;
+}
+
+.trail-pending {
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  color: #93c5fd;
+}
+
+@media (max-width: 480px) {
+  .aviation-mapbox-popup.mapboxgl-popup {
+    max-width: min(310px, calc(100vw - 24px)) !important;
+  }
+
+  .flight-popup {
+    min-width: 225px;
+  }
 }

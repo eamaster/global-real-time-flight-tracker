@@ -1,11 +1,14 @@
-import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
+import { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import mapboxgl from 'mapbox-gl';
 import {
     MAPBOX_TOKEN,
-    API_URL,
+    MAP_STYLE,
     DEFAULT_CENTER,
     DEFAULT_ZOOM,
     BOUNDS_DEBOUNCE_MS,
+    ANIMATION_FRAME_INTERVAL_MS,
+    MAX_EXTRAPOLATION_SECONDS,
+    CORRECTION_BLEND_MS,
 } from '../config/appConfig';
 import {
     trackPathToCoordinates,
@@ -17,229 +20,89 @@ import {
     getRecordedTrail,
     mergeTrailCoordinates,
     MIN_TRAIL_SEGMENT_DEGREES,
-    formatAltitude,
-    formatSpeed,
-    formatHeading,
-    formatSpeedKmh,
+    resolveFlightTrack,
+    extrapolatePosition,
+    trackToSymbolRotation,
+    wrapLongitude,
+    shortestAngleDelta,
+    normalizeAngle,
 } from '../utils/trackUtils';
+import { buildFlightPopupHtml } from '../utils/popupBuilder';
 import './FlightMap.css';
 
-// Set the Mapbox access token from centralised config
 mapboxgl.accessToken = MAPBOX_TOKEN;
 
-const FlightMap = ({ flights, onValidFlightCountChange, selectedAircraft }) => {
+const FlightMap = ({
+    flights,
+    apiBaseUrl,
+    sourceTimestampSec,
+    selectedAircraft,
+    onSelectAircraft,
+    onBoundsChange,
+    onValidFlightCountChange,
+    mapActionsRef,
+}) => {
     const mapContainer = useRef(null);
     const map = useRef(null);
-    const [lng, setLng] = useState(DEFAULT_CENTER.lng);
-    const [lat, setLat] = useState(DEFAULT_CENTER.lat);
-    const [zoom, setZoom] = useState(DEFAULT_ZOOM);
     const [isMapLoaded, setIsMapLoaded] = useState(false);
-    const [selectedFlight, setSelectedFlight] = useState(null);
-    const updateFrame = useRef(null);
-    const animationFrame = useRef(null);
-    const previousPositions = useRef(new Map()); // Store previous positions for interpolation
-    const targetPositions = useRef(new Map()); // Store target positions
-    const interpolationStartTime = useRef(null); // When interpolation started
-    const INTERPOLATION_DURATION = 15000; // 15 seconds to match update interval
-    const currentPopup = useRef(null); // Track current popup
-    const [loadingFlightInfo, setLoadingFlightInfo] = useState(false); // Loading state for flight info
-    const liveTrailCoordinates = useRef([]);
-    const selectedFlightIcao = useRef(null);
-    const historicalTrailWaypointCount = useRef(0);
+
+    const animationTimerRef = useRef(null);
+    const kinematicStatesRef = useRef(new Map());
     const flightPositionHistory = useRef(new Map());
     const validFlightsRef = useRef([]);
-    const showEnhancedPopupRef = useRef(null);
+    const apiBaseUrlRef = useRef(apiBaseUrl);
+    const onBoundsChangeRef = useRef(onBoundsChange);
+    const onSelectAircraftRef = useRef(onSelectAircraft);
 
-    // Memoize valid flights to avoid recalculating
+    const currentPopup = useRef(null);
+    const selectedFlightIcao = useRef(null);
+    const selectedFlightInfoCache = useRef(null);
+    const liveTrailCoordinates = useRef([]);
+    const apiTrailWaypointCount = useRef(0);
+    const suppressPopupCloseClear = useRef(false);
+
+    apiBaseUrlRef.current = apiBaseUrl;
+    onBoundsChangeRef.current = onBoundsChange;
+    onSelectAircraftRef.current = onSelectAircraft;
+
+    // Validate coordinates before kinematics & WebGL layer rendering
     const validFlights = useMemo(() => {
-        return flights.filter(flight =>
-            flight &&
-            flight.icao24 &&
-            typeof flight.latitude  === 'number' &&
-            typeof flight.longitude === 'number' &&
-            !isNaN(flight.latitude)  &&
-            !isNaN(flight.longitude) &&
-            Math.abs(flight.latitude)  <= 90  &&
-            Math.abs(flight.longitude) <= 180 &&
-            typeof flight.heading === 'number'
+        return flights.filter(
+            (flight) =>
+                flight &&
+                flight.icao24 &&
+                Number.isFinite(flight.latitude) &&
+                Number.isFinite(flight.longitude) &&
+                Math.abs(flight.latitude) <= 85 &&
+                Math.abs(flight.longitude) <= 180
         );
     }, [flights]);
 
     validFlightsRef.current = validFlights;
 
-    // Notify parent of valid flight count via useEffect (NOT inside useMemo —
-    // calling a state-setter during render is a React rule violation).
     useEffect(() => {
-        if (onValidFlightCountChange) {
-            onValidFlightCountChange(validFlights.length);
-        }
+        onValidFlightCountChange?.(validFlights.length);
     }, [validFlights.length, onValidFlightCountChange]);
 
-    // Accumulate poll snapshots so trails are available before an aircraft is clicked.
     useEffect(() => {
         recordFlightPositions(flightPositionHistory.current, validFlights);
     }, [validFlights]);
 
-    useEffect(() => {
-        if (map.current) return; // initialize map only once
-
-        map.current = new mapboxgl.Map({
-            container: mapContainer.current,
-            style: 'mapbox://styles/mapbox/navigation-night-v1',
-            center: [DEFAULT_CENTER.lng, DEFAULT_CENTER.lat],
-            zoom: DEFAULT_ZOOM,   // zoom 5 → bbox ~35°×25°, within the 80° limit
-            antialias: false,
-            preserveDrawingBuffer: false,
-            renderWorldCopies: false,
-            maxZoom: 12,
-            minZoom: 1,
-        });
-
-        map.current.on('load', () => {
-            // Dispatch initial bounds so the backend can be queried with a bounding box
-            try {
-                const b = map.current.getBounds();
-                const detail = {
-                    lat_min: b.getSouth(),
-                    lon_min: b.getWest(),
-                    lat_max: b.getNorth(),
-                    lon_max: b.getEast()
-                };
-                window.dispatchEvent(new CustomEvent('map-bounds-changed', { detail }));
-            } catch (_) {}
-
-            // Add source for flight data with smooth transitions
-            map.current.addSource('flights', {
-                type: 'geojson',
-                data: {
-                    type: 'FeatureCollection',
-                    features: []
-                },
-                // Enable smooth transitions between position updates
-                lineMetrics: true,
-                tolerance: 0.375,
-                maxzoom: 14
+    const clearTrailOnMap = useCallback(() => {
+        if (map.current?.getSource('flight-trails')) {
+            map.current.getSource('flight-trails').setData({
+                type: 'FeatureCollection',
+                features: [],
             });
-
-            // Add source for flight trails
-            map.current.addSource('flight-trails', {
-                type: 'geojson',
-                data: {
-                    type: 'FeatureCollection',
-                    features: []
-                }
-            });
-
-            // Add layer for flight trails (behind markers)
-            map.current.addLayer({
-                id: 'flight-trails',
-                type: 'line',
-                source: 'flight-trails',
-                paint: {
-                    'line-color': '#4CAF50',
-                    'line-width': 2,
-                    'line-opacity': 0.7
-                }
-            });
-
-            // Add layer for airplane symbols with rotation
-            map.current.addLayer({
-                id: 'flight-markers',
-                type: 'symbol',
-                source: 'flights',
-                layout: {
-                    // Use emoji text for all markers (reliable cross-platform)
-                    'text-field': '✈️',
-                    'text-size': 28, // Even larger emoji for better visibility
-                    'text-rotate': ['get', 'heading'],
-                    'text-rotation-alignment': 'map',
-                    'text-allow-overlap': true,
-                    'text-ignore-placement': true,
-                    'text-font': ['Open Sans Regular', 'Arial Unicode MS Regular']
-                },
-                paint: {
-                    'text-color': ['case',
-                        ['==', ['get', 'icao24'], selectedAircraft || ''], 
-                        '#FFD700', // Gold for selected
-                        '#4A90E2'  // Blue for others
-                    ],
-                    'text-halo-width': 0, // No halo
-                    'text-opacity': 1
-                }
-            });
-            // Click handler registered in a separate effect (avoids stale closures).
-
-            // Change cursor on hover
-            map.current.on('mouseenter', 'flight-markers', () => {
-                map.current.getCanvas().style.cursor = 'pointer';
-            });
-
-            map.current.on('mouseleave', 'flight-markers', () => {
-                map.current.getCanvas().style.cursor = '';
-            });
-
-            setIsMapLoaded(true);
-        });
-
-        // Emit bounds on moveend (debounced) — much less API chatter than on 'move'
-        let boundsDebounceTimer = null;
-        const emitBounds = () => {
-            if (boundsDebounceTimer) clearTimeout(boundsDebounceTimer);
-            boundsDebounceTimer = setTimeout(() => {
-                if (!map.current) return;
-                try {
-                    const b = map.current.getBounds();
-                    const detail = {
-                        lat_min: b.getSouth(),
-                        lon_min: b.getWest(),
-                        lat_max: b.getNorth(),
-                        lon_max: b.getEast(),
-                    };
-                    window.dispatchEvent(new CustomEvent('map-bounds-changed', { detail }));
-                    setLng(map.current.getCenter().lng.toFixed(4));
-                    setLat(map.current.getCenter().lat.toFixed(4));
-                    setZoom(map.current.getZoom().toFixed(2));
-                } catch (_) {}
-            }, BOUNDS_DEBOUNCE_MS);
-        };
-
-        map.current.on('moveend', emitBounds);
-
-        // Add navigation control
-        map.current.addControl(new mapboxgl.NavigationControl(), 'top-right');
-
-        // Clean up on unmount
-        return () => {
-            if (updateFrame.current) {
-                cancelAnimationFrame(updateFrame.current);
-            }
-            if (animationFrame.current) {
-                cancelAnimationFrame(animationFrame.current);
-            }
-            if (map.current) {
-            map.current.remove();
-            map.current = null;
-            }
-        };
-    }, []);
-
-    // Update the trail status line inside an open popup
-    const updateTrailStatusInPopup = useCallback(() => {
-        if (!currentPopup.current?.isOpen()) return;
-        const statusEl = currentPopup.current.getElement()?.querySelector('[data-trail-status]');
-        if (!statusEl) return;
-
-        const status = {
-            historicalWaypointCount: historicalTrailWaypointCount.current,
-            liveWaypointCount: liveTrailCoordinates.current.length,
-            apiWaypointCount: historicalTrailWaypointCount.current,
-        };
-        statusEl.className = trailStatusClass(status);
-        statusEl.textContent = getTrailStatusMessage(status);
+        }
     }, []);
 
     const setFlightTrailOnMap = useCallback((coordinates) => {
-        if (!map.current?.getSource('flight-trails') || !hasDrawableTrail(coordinates)) return;
+        if (!map.current?.getSource('flight-trails')) return;
+        if (!hasDrawableTrail(coordinates)) {
+            clearTrailOnMap();
+            return;
+        }
         map.current.getSource('flight-trails').setData({
             type: 'FeatureCollection',
             features: [{
@@ -247,389 +110,541 @@ const FlightMap = ({ flights, onValidFlightCountChange, selectedAircraft }) => {
                 geometry: { type: 'LineString', coordinates },
             }],
         });
+    }, [clearTrailOnMap]);
+
+    const updateTrailStatusInPopup = useCallback(() => {
+        if (!currentPopup.current?.isOpen()) return;
+        const container = currentPopup.current.getElement();
+        const statusWrap = container?.querySelector('[data-trail-status]');
+        const statusText = container?.querySelector('[data-trail-text]');
+        if (!statusWrap || !statusText) return;
+
+        const status = {
+            liveWaypointCount: liveTrailCoordinates.current.length,
+            apiWaypointCount: apiTrailWaypointCount.current,
+        };
+        statusWrap.className = trailStatusClass(status);
+        statusText.textContent = getTrailStatusMessage(status);
     }, []);
 
-    // Enhanced popup with flight info and trail
+    // Open and enrich popup for a clicked/searched flight (race-condition safe)
     const showEnhancedPopup = useCallback(async (flight) => {
         const icao = normalizeIcao24(flight?.icao24);
-        if (!icao) return;
+        if (!icao || !map.current) return;
 
-        setSelectedFlight(flight);
-        setLoadingFlightInfo(true);
+        selectedFlightIcao.current = icao;
+        selectedFlightInfoCache.current = null;
+        apiTrailWaypointCount.current = 0;
 
-        // Close existing popup
         if (currentPopup.current) {
+            suppressPopupCloseClear.current = true;
             currentPopup.current.remove();
+            suppressPopupCloseClear.current = false;
         }
 
-        // Initial popup with basic info
-        const callsignSafe = (flight.callsign || 'Unknown Flight').replace(/[<>"'&]/g, c => ({'<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','&':'&amp;'}[c]));
-        const countrySafe  = (flight.origin_country || 'Unknown').replace(/[<>"'&]/g, c => ({'<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','&':'&amp;'}[c]));
+        // Seed trail immediately from client poll history so user gets instant visual feedback
+        const polledTrail = getRecordedTrail(flightPositionHistory.current, icao);
+        const initialTrail = mergeTrailCoordinates(polledTrail, [[flight.longitude, flight.latitude]]);
+        liveTrailCoordinates.current = initialTrail;
+        setFlightTrailOnMap(initialTrail);
 
-        let popupContent = `
-            <div class="flight-popup">
-                <h3>${callsignSafe}</h3>
-                <p><strong>ICAO24:</strong> ${flight.icao24}</p>
-                <p><strong>Origin:</strong> ${countrySafe}</p>
-                <p><strong>Altitude:</strong> ${flight.altitude_ft ? `${flight.altitude_ft} ft` : (flight.baro_altitude ? `${Math.round(flight.baro_altitude)}m` : 'N/A')}</p>
-                <p><strong>Speed:</strong> ${flight.speed_kts ? `${flight.speed_kts} kts` : 'N/A'}</p>
-                <p><strong>True Course:</strong> ${typeof flight.true_track === 'number' ? `${Math.round(flight.true_track)}°` : 'N/A'}</p>
-                <p class="loading-info">⏳ Loading flight route...</p>
-            </div>
-        `;
+        const initialTrailStatus = {
+            apiWaypointCount: 0,
+            liveWaypointCount: initialTrail.length,
+        };
 
         const popup = new mapboxgl.Popup({
-            offset: 25,
+            offset: 18,
             closeButton: true,
             closeOnClick: true,
-            maxWidth: '350px',
+            maxWidth: '340px',
+            className: 'aviation-mapbox-popup',
         })
-        .setLngLat([flight.longitude, flight.latitude])
-        .setHTML(popupContent)
-        .addTo(map.current);
+            .setLngLat([flight.longitude, flight.latitude])
+            .setHTML(buildFlightPopupHtml(flight, { loadingRoute: true, trailStatus: initialTrailStatus }))
+            .addTo(map.current);
 
         currentPopup.current = popup;
 
         popup.on('close', () => {
-            setSelectedFlight(null);
+            if (suppressPopupCloseClear.current) return;
             selectedFlightIcao.current = null;
+            selectedFlightInfoCache.current = null;
             liveTrailCoordinates.current = [];
-            historicalTrailWaypointCount.current = 0;
-            // Clear flight trail
-            if (map.current?.getSource('flight-trails')) {
-                map.current.getSource('flight-trails').setData({
-                    type: 'FeatureCollection',
-                    features: [],
-                });
-            }
+            apiTrailWaypointCount.current = 0;
+            clearTrailOnMap();
+            onSelectAircraftRef.current?.(null);
         });
 
-        // Fetch flight info and track in parallel — failures are non-fatal
         try {
+            const base = apiBaseUrlRef.current || '';
             const [flightInfoRes, trackRes] = await Promise.all([
-                fetch(`${API_URL}/api/flight-info?icao24=${flight.icao24}`).catch(() => null),
-                fetch(`${API_URL}/api/flight-track?icao24=${flight.icao24}`).catch(() => null),
+                fetch(`${base}/api/flight-info?icao24=${encodeURIComponent(icao)}`).catch(() => null),
+                fetch(`${base}/api/flight-track?icao24=${encodeURIComponent(icao)}`).catch(() => null),
             ]);
+
+            // Guard against race condition if user clicked another aircraft while awaiting
+            if (selectedFlightIcao.current !== icao) return;
 
             const flightInfo = flightInfoRes?.ok ? await flightInfoRes.json().catch(() => null) : null;
-            const track      = trackRes?.ok      ? await trackRes.json().catch(() => null)      : null;
-            const trackPath  = Array.isArray(track?.path) ? track.path : [];
+            const track = trackRes?.ok ? await trackRes.json().catch(() => null) : null;
+
+            if (selectedFlightIcao.current !== icao) return;
+
+            selectedFlightInfoCache.current = flightInfo;
+            const trackPath = Array.isArray(track?.path) ? track.path : [];
             const apiCoordinates = trackPathToCoordinates(trackPath);
-            const polledTrail = getRecordedTrail(flightPositionHistory.current, icao);
-            const mergedCoordinates = mergeTrailCoordinates(apiCoordinates, polledTrail, [
-                [flight.longitude, flight.latitude],
-            ]);
-            historicalTrailWaypointCount.current = trackPath.length;
+            const latestPolled = getRecordedTrail(flightPositionHistory.current, icao);
+            const latestFlight = validFlightsRef.current.find((f) => normalizeIcao24(f.icao24) === icao) || flight;
 
-            if (hasDrawableTrail(mergedCoordinates)) {
-                liveTrailCoordinates.current = [...mergedCoordinates];
-                selectedFlightIcao.current = icao;
-                setFlightTrailOnMap(mergedCoordinates);
-            } else {
-                liveTrailCoordinates.current = [[flight.longitude, flight.latitude]];
-                selectedFlightIcao.current = icao;
-            }
+            const mergedCoordinates = mergeTrailCoordinates(
+                apiCoordinates,
+                latestPolled,
+                [[latestFlight.longitude, latestFlight.latitude]]
+            );
 
-            const heading = formatHeading(flight);
+            apiTrailWaypointCount.current = apiCoordinates.length;
+            liveTrailCoordinates.current = mergedCoordinates;
+            setFlightTrailOnMap(mergedCoordinates);
+
             const trailStatus = {
                 apiWaypointCount: apiCoordinates.length,
-                liveWaypointCount: liveTrailCoordinates.current.length,
-                historicalWaypointCount: trackPath.length,
+                liveWaypointCount: mergedCoordinates.length,
             };
 
-            // Update popup with enhanced info
-            if (currentPopup.current && currentPopup.current.isOpen()) {
-                const enhancedContent = `
-                    <div class="flight-popup">
-                        <h3>${flight.callsign || 'Unknown Flight'}</h3>
-                        <p><strong>ICAO24:</strong> ${flight.icao24}</p>
-                        ${flightInfo && flightInfo.estDepartureAirport ? `
-                            <p class="route-info"><strong>Route:</strong> ${flightInfo.estDepartureAirport} → ${flightInfo.estArrivalAirport || '?'}</p>
-                            <p><strong>Departure:</strong> ${new Date(flightInfo.firstSeen * 1000).toLocaleTimeString()}</p>
-                            ${flightInfo.lastSeen ? `<p><strong>Duration:</strong> ${Math.round((flightInfo.lastSeen - flightInfo.firstSeen) / 60)} min</p>` : ''}
-                        ` : '<p class="info-note">📍 Real-time position tracking</p>'}
-                        <hr style="border-color: rgba(0,0,0,0.1); margin: 8px 0">
-                        <p><strong>Origin Country:</strong> ${flight.origin_country || 'Unknown'}</p>
-                        ${flight.aircraft_type && flight.aircraft_type !== 'Unknown' && flight.aircraft_type !== 'No information at all' ? 
-                            `<p><strong>Category:</strong> ${flight.aircraft_type}</p>` : ''}
-                        <p><strong>Altitude:</strong> ${formatAltitude(flight)}</p>
-                        <p><strong>Speed:</strong> ${formatSpeed(flight)}${formatSpeedKmh(flight) != null ? ` (${formatSpeedKmh(flight)} km/h)` : ''}</p>
-                        <p><strong>Heading:</strong> ${heading != null ? `${Math.round(heading)}° ${getCompassDirection(heading)}` : 'N/A'}</p>
-                        <p><strong>Vertical Rate:</strong> ${flight.vertical_rate ? `${Math.round(flight.vertical_rate)} m/s ${flight.vertical_rate > 0 ? '⬆️ Climbing' : flight.vertical_rate < 0 ? '⬇️ Descending' : '➡️ Level'}` : 'N/A'}</p>
-                        <p><strong>Position Source:</strong> ${getPositionSource(flight.position_source)}</p>
-                        <p class="${trailStatusClass(trailStatus)}" data-trail-status>${getTrailStatusMessage(trailStatus)}</p>
-                    </div>
-                `;
-                currentPopup.current.setHTML(enhancedContent);
+            if (currentPopup.current?.isOpen()) {
+                currentPopup.current.setHTML(
+                    buildFlightPopupHtml(latestFlight, {
+                        flightInfo,
+                        loadingRoute: false,
+                        trailStatus,
+                    })
+                );
             }
-        } catch (error) {
-            console.error('Error loading flight info:', error);
-        } finally {
-            setLoadingFlightInfo(false);
+        } catch (err) {
+            console.error('[Popup] Failed to load extended flight details:', err);
         }
-    }, [setFlightTrailOnMap, updateTrailStatusInPopup]);
+    }, [clearTrailOnMap, setFlightTrailOnMap]);
 
+    const showEnhancedPopupRef = useRef(showEnhancedPopup);
     showEnhancedPopupRef.current = showEnhancedPopup;
 
-    // Register marker click handler with refs so it always sees latest flights/popup logic.
+    // Expose imperative map actions (resetView, flyToFlight) to parent without window reload
+    useEffect(() => {
+        if (!mapActionsRef) return;
+        mapActionsRef.current = {
+            resetView: () => {
+                if (currentPopup.current) {
+                    currentPopup.current.remove();
+                }
+                map.current?.flyTo({
+                    center: [DEFAULT_CENTER.lng, DEFAULT_CENTER.lat],
+                    zoom: DEFAULT_ZOOM,
+                    bearing: 0,
+                    pitch: 0,
+                    duration: 1400,
+                });
+            },
+            focusFlight: (flight) => {
+                if (!map.current || !flight) return;
+                const targetZoom = Math.max(map.current.getZoom(), 7.5);
+                map.current.flyTo({
+                    center: [flight.longitude, flight.latitude],
+                    zoom: targetZoom,
+                    duration: 1500,
+                });
+                showEnhancedPopupRef.current?.(flight);
+            },
+            closePopup: () => {
+                if (currentPopup.current) {
+                    currentPopup.current.remove();
+                }
+            },
+        };
+    }, [mapActionsRef]);
+
+    // Initialize Mapbox GL JS once
+    useEffect(() => {
+        if (map.current || !MAPBOX_TOKEN) return;
+
+        const instance = new mapboxgl.Map({
+            container: mapContainer.current,
+            style: MAP_STYLE,
+            center: [DEFAULT_CENTER.lng, DEFAULT_CENTER.lat],
+            zoom: DEFAULT_ZOOM,
+            antialias: false,
+            preserveDrawingBuffer: false,
+            renderWorldCopies: false,
+            maxZoom: 13,
+            minZoom: 1.2,
+        });
+
+        map.current = instance;
+
+        const readAndEmitBounds = () => {
+            if (!map.current) return;
+            try {
+                const b = map.current.getBounds();
+                onBoundsChangeRef.current?.({
+                    lat_min: b.getSouth(),
+                    lon_min: b.getWest(),
+                    lat_max: b.getNorth(),
+                    lon_max: b.getEast(),
+                    zoom: map.current.getZoom(),
+                });
+            } catch (_) {
+                // Ignore transient projection read errors during init
+            }
+        };
+
+        let boundsDebounceTimer = null;
+        const debouncedEmitBounds = () => {
+            if (boundsDebounceTimer) clearTimeout(boundsDebounceTimer);
+            boundsDebounceTimer = setTimeout(readAndEmitBounds, BOUNDS_DEBOUNCE_MS);
+        };
+
+        instance.on('load', () => {
+            instance.addSource('flight-trails', {
+                type: 'geojson',
+                data: { type: 'FeatureCollection', features: [] },
+            });
+
+            instance.addSource('flights', {
+                type: 'geojson',
+                data: { type: 'FeatureCollection', features: [] },
+                tolerance: 0.35,
+                maxzoom: 14,
+            });
+
+            instance.addLayer({
+                id: 'flight-trails-glow',
+                type: 'line',
+                source: 'flight-trails',
+                paint: {
+                    'line-color': '#38bdf8',
+                    'line-width': 5,
+                    'line-opacity': 0.22,
+                },
+            });
+
+            instance.addLayer({
+                id: 'flight-trails',
+                type: 'line',
+                source: 'flight-trails',
+                layout: {
+                    'line-cap': 'round',
+                    'line-join': 'round',
+                },
+                paint: {
+                    'line-color': '#34d399',
+                    'line-width': 2.5,
+                    'line-opacity': 0.9,
+                },
+            });
+
+            // Keep crisp Mapbox vector airplane glyph (U+2708) with map-aligned pitch & bearing
+            instance.addLayer({
+                id: 'flight-markers',
+                type: 'symbol',
+                source: 'flights',
+                layout: {
+                    'text-field': '\u2708',
+                    'text-size': [
+                        'interpolate',
+                        ['linear'],
+                        ['zoom'],
+                        1.2, 13,
+                        3.5, 17,
+                        5.5, 22,
+                        8,   27,
+                        11,  32,
+                    ],
+                    'text-rotate': ['get', 'rotation'],
+                    'text-rotation-alignment': 'map',
+                    'text-pitch-alignment': 'map',
+                    'text-allow-overlap': true,
+                    'text-ignore-placement': true,
+                    'text-font': ['Open Sans Regular', 'Arial Unicode MS Regular'],
+                },
+                paint: {
+                    'text-color': '#60a5fa',
+                    'text-halo-color': 'rgba(15, 23, 42, 0.75)',
+                    'text-halo-width': 1,
+                    'text-opacity': 0.95,
+                },
+            });
+
+            instance.on('mouseenter', 'flight-markers', () => {
+                instance.getCanvas().style.cursor = 'pointer';
+            });
+
+            instance.on('mouseleave', 'flight-markers', () => {
+                instance.getCanvas().style.cursor = '';
+            });
+
+            setIsMapLoaded(true);
+            readAndEmitBounds();
+        });
+
+        instance.on('moveend', debouncedEmitBounds);
+        instance.addControl(new mapboxgl.NavigationControl({ visualizePitch: true }), 'bottom-right');
+
+        return () => {
+            if (boundsDebounceTimer) clearTimeout(boundsDebounceTimer);
+            if (animationTimerRef.current) clearInterval(animationTimerRef.current);
+            instance.remove();
+            map.current = null;
+        };
+    }, []);
+
+    // Click handler for aircraft markers on the map
     useEffect(() => {
         if (!isMapLoaded || !map.current) return;
 
-        const onMarkerClick = async (e) => {
-            const icao = normalizeIcao24(e.features?.[0]?.properties?.icao24);
-            if (!icao) return;
+        const handleMarkerClick = (e) => {
+            const clickedIcao = normalizeIcao24(e.features?.[0]?.properties?.icao24);
+            if (!clickedIcao) return;
 
-            const fullFlight = validFlightsRef.current.find(
-                (f) => normalizeIcao24(f.icao24) === icao
+            const flight = validFlightsRef.current.find(
+                (f) => normalizeIcao24(f.icao24) === clickedIcao
             );
-            if (fullFlight) {
-                await showEnhancedPopupRef.current?.(fullFlight);
+            if (flight) {
+                onSelectAircraftRef.current?.(flight.icao24, flight.callsign || flight.icao24);
+                showEnhancedPopupRef.current?.(flight);
             }
         };
 
-        map.current.on('click', 'flight-markers', onMarkerClick);
+        const instance = map.current;
+        instance.on('click', 'flight-markers', handleMarkerClick);
         return () => {
-            map.current?.off('click', 'flight-markers', onMarkerClick);
+            instance.off('click', 'flight-markers', handleMarkerClick);
         };
     }, [isMapLoaded]);
 
-    // Helper function to get position source description
-    const getPositionSource = (source) => {
-        const sources = {
-            0: 'ADS-B',
-            1: 'ASTERIX',
-            2: 'MLAT',
-            3: 'FLARM'
+    // Dynamically highlight selected aircraft in bright gold on the Mapbox symbol layer
+    useEffect(() => {
+        if (!isMapLoaded || !map.current?.getLayer('flight-markers')) return;
+        const normalizedSelected = normalizeIcao24(selectedAircraft) || '';
+
+        map.current.setPaintProperty('flight-markers', 'text-color', [
+            'case',
+            ['==', ['get', 'icao24'], normalizedSelected],
+            '#fbbf24',
+            '#60a5fa',
+        ]);
+
+        map.current.setPaintProperty('flight-markers', 'text-halo-width', [
+            'case',
+            ['==', ['get', 'icao24'], normalizedSelected],
+            2,
+            1,
+        ]);
+
+        if (!normalizedSelected && currentPopup.current?.isOpen()) {
+            suppressPopupCloseClear.current = true;
+            currentPopup.current.remove();
+            suppressPopupCloseClear.current = false;
+            selectedFlightIcao.current = null;
+            clearTrailOnMap();
+        }
+    }, [isMapLoaded, selectedAircraft, clearTrailOnMap]);
+
+    // Compute current dead-reckoned + smoothly blended position for a single kinematic entry
+    const evaluateKinematicState = useCallback((state, nowMs) => {
+        const dtSec = Math.min(
+            MAX_EXTRAPOLATION_SECONDS,
+            Math.max(0, (nowMs - state.baseEpochMs) / 1000)
+        );
+
+        const projected = extrapolatePosition(
+            state.baseLat,
+            state.baseLon,
+            state.velocity,
+            state.track,
+            dtSec,
+            state.trackRate
+        );
+
+        const blendElapsed = nowMs - state.blendStartMs;
+        if (blendElapsed >= CORRECTION_BLEND_MS || (state.offsetLat === 0 && state.offsetLon === 0 && state.offsetTrack === 0)) {
+            return projected;
+        }
+
+        const t = Math.max(0, 1 - blendElapsed / CORRECTION_BLEND_MS);
+        const ease = t * t; // Smooth quadratic decay of residual poll error
+        return {
+            latitude: Math.max(-85, Math.min(85, projected.latitude + state.offsetLat * ease)),
+            longitude: wrapLongitude(projected.longitude + state.offsetLon * ease),
+            track: normalizeAngle(projected.track + state.offsetTrack * ease) ?? projected.track,
         };
-        return sources[source] || 'Unknown';
-    };
+    }, []);
 
-    // Helper function to get compass direction from heading
-    const getCompassDirection = (heading) => {
-        if (typeof heading !== 'number') return '';
-        const directions = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
-        const index = Math.round(((heading % 360) / 22.5)) % 16;
-        return `(${directions[index]})`;
-    };
+    // Ingest new poll snapshot into spherical dead-reckoning state map
+    useEffect(() => {
+        if (!isMapLoaded || !map.current) return;
 
-    // Smooth interpolation animation loop
-    const animateFlights = useCallback(() => {
-        if (!isMapLoaded || !map.current || targetPositions.current.size === 0) {
-            animationFrame.current = requestAnimationFrame(animateFlights);
+        if (validFlights.length === 0) {
+            kinematicStatesRef.current.clear();
+            map.current.getSource('flights')?.setData({
+                type: 'FeatureCollection',
+                features: [],
+            });
             return;
         }
 
-        const now = Date.now();
-        const elapsed = now - (interpolationStartTime.current || now);
-        const progress = Math.min(elapsed / INTERPOLATION_DURATION, 1);
-        
-        // Linear interpolation (no easing for consistent speed)
-        const interpolatedFeatures = [];
-        targetPositions.current.forEach((target, icao24) => {
-            const previous = previousPositions.current.get(icao24);
-            
-            if (!previous || progress >= 1.0) {
-                // No previous position OR interpolation complete - use target position directly
-                interpolatedFeatures.push(createFeature(target, target.longitude, target.latitude));
-                return;
+        const nowMs = Date.now();
+        const refServerSec = Number.isFinite(sourceTimestampSec)
+            ? sourceTimestampSec
+            : Math.floor(nowMs / 1000);
+
+        const nextStates = new Map();
+
+        for (const flight of validFlights) {
+            const icao = normalizeIcao24(flight.icao24);
+            if (!icao) continue;
+
+            const prev = kinematicStatesRef.current.get(icao);
+            const resolvedTrack = resolveFlightTrack(flight, prev);
+            const velocityMps = Number.isFinite(flight.velocity) ? flight.velocity : 0;
+            const trackRate = Number.isFinite(flight.track_rate) ? flight.track_rate : 0;
+
+            // Compensate for upstream position age (bounded 0..10s) without client clock-skew sensitivity
+            const posAgeSec = Number.isFinite(flight.time_position)
+                ? Math.max(0, Math.min(10, refServerSec - flight.time_position))
+                : 0;
+            const baseEpochMs = nowMs - posAgeSec * 1000;
+
+            let offsetLat = 0;
+            let offsetLon = 0;
+            let offsetTrack = 0;
+
+            if (prev) {
+                const prevRendered = evaluateKinematicState(prev, nowMs);
+                const nextImmediate = extrapolatePosition(
+                    flight.latitude,
+                    flight.longitude,
+                    velocityMps,
+                    resolvedTrack,
+                    posAgeSec,
+                    trackRate
+                );
+
+                const dLat = prevRendered.latitude - nextImmediate.latitude;
+                const dLon = wrapLongitude(prevRendered.longitude - nextImmediate.longitude);
+
+                // Smoothly blend small telemetry corrections; snap only if aircraft jumped > 3°
+                if (Math.abs(dLat) < 3 && Math.abs(dLon) < 3) {
+                    offsetLat = dLat;
+                    offsetLon = dLon;
+                    offsetTrack = shortestAngleDelta(nextImmediate.track, prevRendered.track);
+                }
             }
 
-            // Linear interpolation between previous and target positions
-            const lng = previous.longitude + (target.longitude - previous.longitude) * progress;
-            const lat = previous.latitude + (target.latitude - previous.latitude) * progress;
-            
-            // Smooth heading interpolation (handle 360° wraparound)
-            let headingDiff = target.heading - previous.heading;
-            if (headingDiff > 180) headingDiff -= 360;
-            if (headingDiff < -180) headingDiff += 360;
-            const heading = previous.heading + headingDiff * progress;
-
-            interpolatedFeatures.push(createFeature({
-                ...target,
-                heading: heading
-            }, lng, lat));
-        });
-
-        // Update map with interpolated positions
-        if (map.current.getSource('flights')) {
-            map.current.getSource('flights').setData({
-                type: 'FeatureCollection',
-                features: interpolatedFeatures
+            nextStates.set(icao, {
+                icao,
+                flight,
+                baseLat: flight.latitude,
+                baseLon: flight.longitude,
+                baseEpochMs,
+                velocity: velocityMps,
+                track: resolvedTrack,
+                trackRate,
+                offsetLat,
+                offsetLon,
+                offsetTrack,
+                blendStartMs: nowMs,
             });
         }
 
-        // Continue animation
-        animationFrame.current = requestAnimationFrame(animateFlights);
-    }, [isMapLoaded, INTERPOLATION_DURATION]);
+        kinematicStatesRef.current = nextStates;
 
-    // Helper function to create GeoJSON feature
-    const createFeature = (flight, lng, lat) => {
-                // Use true_track for actual course over ground (movement direction)
-                const actualHeading = typeof flight.true_track === 'number' ? flight.true_track : 
-                                    (typeof flight.heading === 'number' ? flight.heading : 0);
-                
-        // Airplane emoji ✈️ naturally points to the right (East = 90°)
-        // To align the nose with true_track direction, subtract 90°
-        const adjustedHeading = actualHeading - 90;
-                
-                return {
+        // Refresh open popup & live trail when active flight receives new poll data
+        const activeIcao = selectedFlightIcao.current;
+        if (activeIcao && nextStates.has(activeIcao)) {
+            const activeEntry = nextStates.get(activeIcao);
+            const activeFlight = activeEntry.flight;
+            const newCoord = [activeFlight.longitude, activeFlight.latitude];
+            const lastCoord = liveTrailCoordinates.current[liveTrailCoordinates.current.length - 1];
+
+            if (
+                !lastCoord ||
+                Math.abs(lastCoord[0] - newCoord[0]) > MIN_TRAIL_SEGMENT_DEGREES ||
+                Math.abs(lastCoord[1] - newCoord[1]) > MIN_TRAIL_SEGMENT_DEGREES
+            ) {
+                liveTrailCoordinates.current = [
+                    ...liveTrailCoordinates.current.slice(-119),
+                    newCoord,
+                ];
+                setFlightTrailOnMap(liveTrailCoordinates.current);
+            }
+
+            if (currentPopup.current?.isOpen()) {
+                currentPopup.current.setHTML(
+                    buildFlightPopupHtml(activeFlight, {
+                        flightInfo: selectedFlightInfoCache.current,
+                        loadingRoute: false,
+                        trailStatus: {
+                            apiWaypointCount: apiTrailWaypointCount.current,
+                            liveWaypointCount: liveTrailCoordinates.current.length,
+                        },
+                    })
+                );
+            } else {
+                updateTrailStatusInPopup();
+            }
+        }
+    }, [validFlights, sourceTimestampSec, isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTrailStatusInPopup]);
+
+    // Throttled 20 Hz kinematic render loop (pauses automatically when browser tab is hidden)
+    useEffect(() => {
+        if (!isMapLoaded || !map.current) return;
+
+        const renderTick = () => {
+            if (document.visibilityState === 'hidden') return;
+            if (!map.current?.getSource('flights')) return;
+            if (kinematicStatesRef.current.size === 0) return;
+
+            const nowMs = Date.now();
+            const features = [];
+            const activeIcao = selectedFlightIcao.current;
+
+            kinematicStatesRef.current.forEach((state, icao) => {
+                const pos = evaluateKinematicState(state, nowMs);
+                const rotation = trackToSymbolRotation(pos.track);
+
+                features.push({
                     type: 'Feature',
                     properties: {
-                        icao24: flight.icao24,
-                        callsign: flight.callsign || 'Unknown',
-                        origin_country: flight.origin_country || 'Unknown',
-                        baro_altitude: flight.baro_altitude,
-                        geo_altitude: flight.geo_altitude,
-                        altitude_ft: flight.altitude_ft,
-                        velocity: flight.velocity,
-                        speed_kts: flight.speed_kts,
-                        vertical_rate: flight.vertical_rate,
-                        on_ground: flight.on_ground,
-                        position_source: flight.position_source,
-                        true_track: flight.true_track,
-                        aircraft_type: flight.aircraft_type,
-                        heading: adjustedHeading,
-                        timestamp: Date.now(),
+                        icao24: icao,
+                        rotation,
                     },
                     geometry: {
                         type: 'Point',
-                coordinates: [lng, lat]
-            }
+                        coordinates: [pos.longitude, pos.latitude],
+                    },
+                });
+
+                // Keep open popup smoothly anchored to the moving aircraft
+                if (activeIcao === icao && currentPopup.current?.isOpen()) {
+                    currentPopup.current.setLngLat([pos.longitude, pos.latitude]);
+                }
+            });
+
+            map.current.getSource('flights').setData({
+                type: 'FeatureCollection',
+                features,
+            });
         };
-    };
 
-    // Start animation loop when map loads
-    useEffect(() => {
-        if (!isMapLoaded) return;
-
-        animationFrame.current = requestAnimationFrame(animateFlights);
+        renderTick();
+        animationTimerRef.current = setInterval(renderTick, ANIMATION_FRAME_INTERVAL_MS);
 
         return () => {
-            if (animationFrame.current) {
-                cancelAnimationFrame(animationFrame.current);
+            if (animationTimerRef.current) {
+                clearInterval(animationTimerRef.current);
             }
         };
-    }, [isMapLoaded, animateFlights]);
-
-    // Handle selected aircraft - zoom to it
-    useEffect(() => {
-        if (!isMapLoaded || !map.current || !selectedAircraft) return;
-
-        const aircraft = validFlights.find(f => f.icao24 === selectedAircraft);
-        if (aircraft) {
-            // Zoom to aircraft
-            map.current.flyTo({
-                center: [aircraft.longitude, aircraft.latitude],
-                zoom: Math.max(map.current.getZoom(), 8), // Zoom in if needed
-                duration: 2000
-            });
-
-            // Show popup after zoom
-            setTimeout(() => {
-                showEnhancedPopup(aircraft);
-            }, 2000);
-        }
-    }, [selectedAircraft, isMapLoaded, validFlights, showEnhancedPopup]);
-
-    // Update flight data with smooth interpolation
-    useEffect(() => {
-        if (!isMapLoaded || !map.current || validFlights.length === 0) return;
-
-        // Cancel any pending updates
-        if (updateFrame.current) {
-            cancelAnimationFrame(updateFrame.current);
-        }
-
-        // Update target positions and start new interpolation
-        updateFrame.current = requestAnimationFrame(() => {
-            const now = Date.now();
-            const elapsed = now - (interpolationStartTime.current || now);
-            const currentProgress = Math.min(elapsed / INTERPOLATION_DURATION, 1);
-            
-            // Store current interpolated positions as previous positions (prevents backward movement)
-            const newPreviousPositions = new Map();
-            const newTargetPositions = new Map();
-
-            validFlights.forEach(flight => {
-                const icao24 = flight.icao24;
-                const previousPos = previousPositions.current.get(icao24);
-                const currentTarget = targetPositions.current.get(icao24);
-                
-                if (currentTarget && previousPos && currentProgress < 1.0) {
-                    // Calculate current interpolated position (where flight is RIGHT NOW)
-                    const currentLng = previousPos.longitude + (currentTarget.longitude - previousPos.longitude) * currentProgress;
-                    const currentLat = previousPos.latitude + (currentTarget.latitude - previousPos.latitude) * currentProgress;
-                    
-                    // Heading interpolation
-                    let headingDiff = currentTarget.heading - previousPos.heading;
-                    if (headingDiff > 180) headingDiff -= 360;
-                    if (headingDiff < -180) headingDiff += 360;
-                    const currentHeading = previousPos.heading + headingDiff * currentProgress;
-                    
-                    // Use CURRENT interpolated position as previous (smooth continuation)
-                    newPreviousPositions.set(icao24, {
-                        longitude: currentLng,
-                        latitude: currentLat,
-                        heading: currentHeading
-                    });
-                } else if (currentTarget) {
-                    // Interpolation complete or no previous - use target as previous
-                    newPreviousPositions.set(icao24, {
-                        longitude: currentTarget.longitude,
-                        latitude: currentTarget.latitude,
-                        heading: currentTarget.heading || (typeof flight.true_track === 'number' ? flight.true_track : 0)
-                    });
-                } else {
-                    // First time seeing this flight
-                    newPreviousPositions.set(icao24, {
-                        longitude: flight.longitude,
-                        latitude: flight.latitude,
-                        heading: typeof flight.true_track === 'number' ? flight.true_track : 0
-                    });
-                }
-
-                // Set new target position
-                newTargetPositions.set(icao24, {
-                    ...flight,
-                    heading: typeof flight.true_track === 'number' ? flight.true_track : 0
-                });
-            });
-
-            previousPositions.current = newPreviousPositions;
-            targetPositions.current = newTargetPositions;
-            interpolationStartTime.current = Date.now();
-            
-            // Update live trail for selected flight
-            if (selectedFlightIcao.current) {
-                const selectedIcao = normalizeIcao24(selectedFlightIcao.current);
-                const selectedFlight = validFlights.find(
-                    (f) => normalizeIcao24(f.icao24) === selectedIcao
-                );
-                if (selectedFlight) {
-                    const newCoord = [selectedFlight.longitude, selectedFlight.latitude];
-                    
-                    const lastCoord = liveTrailCoordinates.current[liveTrailCoordinates.current.length - 1];
-                    if (
-                        !lastCoord ||
-                        Math.abs(lastCoord[0] - newCoord[0]) > MIN_TRAIL_SEGMENT_DEGREES ||
-                        Math.abs(lastCoord[1] - newCoord[1]) > MIN_TRAIL_SEGMENT_DEGREES
-                    ) {
-                        liveTrailCoordinates.current.push(newCoord);
-                        recordFlightPositions(flightPositionHistory.current, [selectedFlight]);
-                        
-                        // Keep trail to a reasonable length (last 100 points)
-                        if (liveTrailCoordinates.current.length > 100) {
-                            liveTrailCoordinates.current = liveTrailCoordinates.current.slice(-100);
-                        }
-                        
-                        // Update the trail on the map and popup status
-                        setFlightTrailOnMap(liveTrailCoordinates.current);
-                        updateTrailStatusInPopup();
-                    }
-                }
-            }
-        });
-    }, [validFlights, isMapLoaded, INTERPOLATION_DURATION, setFlightTrailOnMap, updateTrailStatusInPopup]);
+    }, [isMapLoaded, evaluateKinematicState]);
 
     return (
         <div className="flight-map-wrapper">

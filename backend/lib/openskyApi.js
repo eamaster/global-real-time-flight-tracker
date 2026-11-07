@@ -8,15 +8,16 @@
  */
 
 const OPENSKY_API_BASE = 'https://opensky-network.org/api';
+const OPENSKY_AUTH_URL = 'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token';
 const LIVE_TRACK_TIME = 0;
 const FLIGHT_INFO_WINDOW_S = 86_400;
-const OPENSKY_SUBREQUEST_TIMEOUT_MS = 12_000;
+const OPENSKY_SUBREQUEST_TIMEOUT_MS = 4_500;
 
 const normalizeIcao24 = (icao24) => {
     if (icao24 == null || typeof icao24 !== 'string') return null;
-    const hex = icao24.trim().toLowerCase().replace(/[^0-9a-f]/g, '');
-    if (!hex || hex.length > 6) return null;
-    return hex.padStart(6, '0');
+    const trimmed = icao24.trim().toLowerCase();
+    if (!/^[0-9a-f]{1,6}$/.test(trimmed)) return null;
+    return trimmed.padStart(6, '0');
 };
 
 const isValidIcao24 = (icao24) => normalizeIcao24(icao24) !== null;
@@ -44,6 +45,12 @@ const trackPathToCoordinates = (path) =>
         .map((p) => [p[2], p[1]]);
 
 const hasDrawableTrack = (path) => trackPathToCoordinates(path).length > 1;
+
+const buildStatesBboxUrl = (minLat, minLon, maxLat, maxLon) =>
+    `${OPENSKY_API_BASE}/states/all?lamin=${minLat}&lomin=${minLon}&lamax=${maxLat}&lomax=${maxLon}&extended=1`;
+
+const buildStatesIcaoUrl = (icao24) =>
+    `${OPENSKY_API_BASE}/states/all?icao24=${normalizeIcao24(icao24)}&extended=1`;
 
 const buildTrackUrl = (icao24, time = LIVE_TRACK_TIME) =>
     `${OPENSKY_API_BASE}/tracks/all?icao24=${normalizeIcao24(icao24)}&time=${time}`;
@@ -105,7 +112,6 @@ async function fetchOpenSkyTrack(icao24, { getAuthHeaders, fetchJson, timeoutMs 
 
         return { track: emptyTrackResponse(icao), source: null };
     } catch (error) {
-        console.error(`[OpenSky track] ${icao}:`, error.message || error);
         return { track: emptyTrackResponse(icao), error: error.message || 'fetch_failed' };
     }
 }
@@ -126,13 +132,13 @@ async function fetchOpenSkyFlightInfo(icao24, { getAuthHeaders, fetchJson, timeo
         return pickLatestFlight(flights);
     } catch (error) {
         if (error?.status === 404) return null;
-        console.error(`[OpenSky flight-info] ${icao}:`, error.message || error);
-        return null;
+        throw error;
     }
 }
 
 module.exports = {
     OPENSKY_API_BASE,
+    OPENSKY_AUTH_URL,
     LIVE_TRACK_TIME,
     FLIGHT_INFO_WINDOW_S,
     OPENSKY_SUBREQUEST_TIMEOUT_MS,
@@ -142,6 +148,8 @@ module.exports = {
     normalizeTrackResponse,
     trackPathToCoordinates,
     hasDrawableTrack,
+    buildStatesBboxUrl,
+    buildStatesIcaoUrl,
     buildTrackUrl,
     buildAircraftFlightsUrl,
     pickLatestFlight,

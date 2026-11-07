@@ -1,7 +1,9 @@
-name: pages build and deployment
+name: CI/CD — Verify, Build & Deploy
 
 on:
   push:
+    branches: [ main ]
+  pull_request:
     branches: [ main ]
   workflow_dispatch:
 
@@ -11,57 +13,84 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "pages"
+  group: pages-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
+  verify-and-build:
+    name: Verify Backend, Lint, Test & Build Frontend
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Run backend automated tests
+        working-directory: backend
+        run: npm test
+
+      - name: Validate Cloudflare Worker bundle (dry-run)
+        working-directory: backend
+        run: npm run check:worker
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Run frontend ESLint (zero warnings)
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: npm test
+
+      - name: Build production frontend
+        working-directory: frontend
+        run: |
+          npm run build
+          touch dist/.nojekyll
+          test -f dist/index.html
+          ls -la dist/
+        env:
+          VITE_MAPBOX_TOKEN: ${{ secrets.VITE_MAPBOX_TOKEN }}
+          VITE_API_URL: https://global-flight-tracker-api.smah0085.workers.dev
+          VITE_BASE_PATH: /global-real-time-flight-tracker/
+          GITHUB_ACTIONS: 'true'
+
+      - name: Configure GitHub Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v4
+
+      - name: Upload GitHub Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: './frontend/dist'
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: verify-and-build
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    
+
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
-
-    - name: Setup Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: '18'
-        cache: 'npm'
-        cache-dependency-path: frontend/package-lock.json
-
-    - name: Install dependencies
-      run: |
-        cd frontend
-        npm ci
-
-    - name: Build
-      run: |
-        cd frontend
-        npm run build
-        # Copy CNAME file to dist directory
-        cp public/CNAME dist/CNAME
-        # Add .nojekyll file to prevent Jekyll processing
-        touch dist/.nojekyll
-        # Verify files are created correctly
-        ls -la dist/
-      env:
-        VITE_MAPBOX_TOKEN: ${{ secrets.VITE_MAPBOX_TOKEN }}
-        # Worker URL is public; bake it in so production never falls back to relative /api
-        VITE_API_URL: https://global-flight-tracker-api.smah0085.workers.dev
-        VITE_BASE_PATH: /global-real-time-flight-tracker/
-        GITHUB_ACTIONS: 'true'
-
-    - name: Setup Pages
-      uses: actions/configure-pages@v4
-
-    - name: Upload artifact
-      uses: actions/upload-pages-artifact@v3
-      with:
-        path: './frontend/dist'
-
-    - name: Deploy to GitHub Pages
-      id: deployment
-      uses: actions/deploy-pages@v4
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

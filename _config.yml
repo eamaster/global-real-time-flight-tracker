@@ -15,6 +15,7 @@ exclude:
   - .gitignore
   - .env
   - .env.local
+  - .dev.vars
   - "*.env"
 
 # GitHub Pages settings
@@ -33,7 +34,7 @@ kramdown:
 
 # Site settings
 title: "Global Real-Time Flight Tracker"
-description: "A web application to track flights in real-time using the OpenSky Network API"
+description: "A web application to track flights in real-time using ADS-B and OpenSky Network APIs"
 
 # GitHub Pages specific settings
 repository: eamaster/global-real-time-flight-tracker

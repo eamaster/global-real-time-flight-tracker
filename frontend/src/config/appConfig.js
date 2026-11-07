@@ -1,70 +1,40 @@
 /**
  * Central application configuration.
- * All environment-specific values and shared constants live here.
- * Import from this file — never scatter env vars or magic numbers across components.
+ * All environment-specific values and shared runtime constants live here.
  */
 
-// ---------------------------------------------------------------------------
-// API URL
-// ---------------------------------------------------------------------------
-// For local development: leave VITE_API_URL empty (or unset) so Vite's proxy
-// forwards /api/* to http://localhost:3001.
-//
-// For production (GitHub Pages + Cloudflare Worker): set VITE_API_URL to the
-// full worker URL, e.g. https://global-flight-tracker-api.smah0085.workers.dev
-//
-// Vite replaces import.meta.env.* at build time, so the bundle is always clean.
-export const API_URL = import.meta.env.VITE_API_URL ?? '';
+const stripTrailingSlash = (url) => (url ? url.trim().replace(/\/+$/, '') : '');
 
-// ---------------------------------------------------------------------------
-// Mapbox
-// ---------------------------------------------------------------------------
-export const MAPBOX_TOKEN = import.meta.env.VITE_MAPBOX_TOKEN ?? '';
+export const PRODUCTION_API_URL = 'https://global-flight-tracker-api.smah0085.workers.dev';
 
-// ---------------------------------------------------------------------------
-// Map defaults
-// Zoom 5 over central Europe gives a bbox of ~35°×25° — well within the
-// 80°×80° limit — so the very first load can immediately fetch real flights.
-// Europe also has the highest ADS-B coverage and flight density worldwide.
-// ---------------------------------------------------------------------------
-export const DEFAULT_CENTER = { lng: 10, lat: 51 }; // Central Europe
+const envApiUrl = stripTrailingSlash(import.meta.env.VITE_API_URL ?? '');
+
+/**
+ * Primary API base URL:
+ * - Uses VITE_API_URL when explicitly set.
+ * - In production builds, defaults to PRODUCTION_API_URL so relative /api never 404s on static hosts.
+ * - In local development, stays '' so Vite proxies /api/* -> http://localhost:3001.
+ */
+export const API_URL = envApiUrl || (import.meta.env.PROD ? PRODUCTION_API_URL : '');
+
+/**
+ * Cloud failover URL used in local dev if localhost:3001 is not running.
+ */
+export const FALLBACK_API_URL = PRODUCTION_API_URL;
+
+export const MAPBOX_TOKEN = (import.meta.env.VITE_MAPBOX_TOKEN ?? '').trim();
+
+export const MAP_STYLE = 'mapbox://styles/mapbox/navigation-night-v1';
+export const DEFAULT_CENTER = { lng: 10.0, lat: 50.5 };
 export const DEFAULT_ZOOM = 5;
 
-// ---------------------------------------------------------------------------
-// Bounding-box limits
-// Matches the backend worker limit.  Both front and back validate against this.
-// ---------------------------------------------------------------------------
-export const MAX_BBOX_DEGREES = 80;
+export const OVERVIEW_BBOX_THRESHOLD_DEG = 80;
 
-// ---------------------------------------------------------------------------
-// Flight filtering constants
-// These values must match (or be more permissive than) the backend equivalents
-// so we don't double-filter aggressively.
-// ---------------------------------------------------------------------------
-
-/** Minimum barometric/geometric altitude in metres to include an aircraft. */
-export const MIN_ALTITUDE_M = 100;
-
-/**
- * Minimum ground-speed in m/s to include an aircraft.
- * 20 m/s ≈ 39 knots — catches helicopters, turboprops, slow climb phases.
- * We only apply this when velocity is explicitly known (non-null).
- */
-export const MIN_SPEED_MPS = 20;
-
-/**
- * Maximum age of the last known position in seconds.
- * OpenSky data can lag 60–120 s, and some feeds are updated every 5 min.
- * 300 s (5 min) is generous enough to keep real flights visible.
- */
-export const MAX_POSITION_AGE_SECONDS = 300;
-
-// ---------------------------------------------------------------------------
-// Fetch / polling
-// ---------------------------------------------------------------------------
-
-/** Milliseconds between automatic refresh cycles. */
+// Polling & debounce intervals (tuned to stay well below Cloudflare & upstream rate limits)
 export const FETCH_INTERVAL_MS = 15_000;
+export const BOUNDS_DEBOUNCE_MS = 500;
 
-/** Minimum milliseconds between bound-change triggered fetches (debounce). */
-export const BOUNDS_DEBOUNCE_MS = 600;
+// Dead-reckoning & smooth blending constants
+export const ANIMATION_FRAME_INTERVAL_MS = 50; // 20 Hz GeoJSON updates — smooth motion, low Worker load
+export const MAX_EXTRAPOLATION_SECONDS = 32;   // Stop extrapolating if data goes stale offline
+export const CORRECTION_BLEND_MS = 2_800;      // Smoothly blend poll corrections over 2.8s
