@@ -9,18 +9,20 @@ import {
     BOUNDS_DEBOUNCE_MS,
     DETAIL_REQUEST_TIMEOUT_MS,
     ANIMATION_FRAME_INTERVAL_MS,
+    TRAIL_HEAD_SYNC_MS,
     MAX_EXTRAPOLATION_SECONDS,
     CORRECTION_BLEND_MS,
 } from '../config/appConfig';
 import {
     trackPathToCoordinates,
-    hasDrawableTrail,
     getTrailStatusMessage,
     trailStatusClass,
     normalizeIcao24,
     recordFlightPositions,
     getRecordedTrail,
     mergeTrailCoordinates,
+    ensureImmediateWakeTrail,
+    buildTrailGeoJson,
     MIN_TRAIL_SEGMENT_DEGREES,
     resolveFlightTrack,
     extrapolatePosition,
@@ -50,6 +52,7 @@ const FlightMap = ({
     const [isMapLoaded, setIsMapLoaded] = useState(false);
 
     const animationTimerRef = useRef(null);
+    const lastTrailSyncMsRef = useRef(0);
     const kinematicStatesRef = useRef(new Map());
     const flightPositionHistory = useRef(new Map());
     const validFlightsRef = useRef([]);
@@ -61,6 +64,7 @@ const FlightMap = ({
     const detailAbortRef = useRef(null);
     const selectedFlightIcao = useRef(null);
     const selectedFlightInfoCache = useRef(null);
+    const baseTrailCoordinates = useRef([]);
     const liveTrailCoordinates = useRef([]);
     const apiTrailWaypointCount = useRef(0);
     const suppressPopupCloseClear = useRef(false);
@@ -92,6 +96,36 @@ const FlightMap = ({
         recordFlightPositions(flightPositionHistory.current, validFlights);
     }, [validFlights]);
 
+    // Compute current dead-reckoned + smoothly blended position for a single kinematic entry
+    const evaluateKinematicState = useCallback((state, nowMs) => {
+        const dtSec = Math.min(
+            MAX_EXTRAPOLATION_SECONDS,
+            Math.max(0, (nowMs - state.baseEpochMs) / 1000)
+        );
+
+        const projected = extrapolatePosition(
+            state.baseLat,
+            state.baseLon,
+            state.velocity,
+            state.track,
+            dtSec,
+            state.trackRate
+        );
+
+        const blendElapsed = nowMs - state.blendStartMs;
+        if (blendElapsed >= CORRECTION_BLEND_MS || (state.offsetLat === 0 && state.offsetLon === 0 && state.offsetTrack === 0)) {
+            return projected;
+        }
+
+        const t = Math.max(0, 1 - blendElapsed / CORRECTION_BLEND_MS);
+        const ease = t * t;
+        return {
+            latitude: Math.max(-85, Math.min(85, projected.latitude + state.offsetLat * ease)),
+            longitude: wrapLongitude(projected.longitude + state.offsetLon * ease),
+            track: normalizeAngle(projected.track + state.offsetTrack * ease) ?? projected.track,
+        };
+    }, []);
+
     const clearTrailOnMap = useCallback(() => {
         if (map.current?.getSource('flight-trails')) {
             map.current.getSource('flight-trails').setData({
@@ -102,19 +136,10 @@ const FlightMap = ({
     }, []);
 
     const setFlightTrailOnMap = useCallback((coordinates) => {
-        if (!map.current?.getSource('flight-trails')) return;
-        if (!hasDrawableTrail(coordinates)) {
-            clearTrailOnMap();
-            return;
-        }
-        map.current.getSource('flight-trails').setData({
-            type: 'FeatureCollection',
-            features: [{
-                type: 'Feature',
-                geometry: { type: 'LineString', coordinates },
-            }],
-        });
-    }, [clearTrailOnMap]);
+        const source = map.current?.getSource('flight-trails');
+        if (!source) return;
+        source.setData(buildTrailGeoJson(coordinates));
+    }, []);
 
     const updateTrailStatusInPopup = useCallback(() => {
         if (!currentPopup.current?.isOpen()) return;
@@ -131,7 +156,7 @@ const FlightMap = ({
         statusText.textContent = getTrailStatusMessage(status);
     }, []);
 
-    // Open and enrich popup for a clicked/searched flight (race-condition safe)
+    // Open and enrich popup + live trajectory for a clicked/searched flight (race-condition safe)
     const showEnhancedPopup = useCallback(async (flight) => {
         const icao = normalizeIcao24(flight?.icao24);
         if (!icao || !map.current) return;
@@ -152,10 +177,26 @@ const FlightMap = ({
             suppressPopupCloseClear.current = false;
         }
 
-        // Seed trail immediately from client poll history so user gets instant visual feedback
+        const nowMs = Date.now();
+        const kinematicEntry = kinematicStatesRef.current.get(icao);
+        const livePos = kinematicEntry
+            ? evaluateKinematicState(kinematicEntry, nowMs)
+            : { longitude: flight.longitude, latitude: flight.latitude };
+
+        // Seed trail immediately from client poll history + live dead-reckoned position + wake tail
         const polledTrail = getRecordedTrail(flightPositionHistory.current, icao);
-        const initialTrail = mergeTrailCoordinates(polledTrail, [[flight.longitude, flight.latitude]]);
+        const seededBase = mergeTrailCoordinates(
+            polledTrail,
+            [[flight.longitude, flight.latitude]]
+        );
+        const initialTrail = ensureImmediateWakeTrail(
+            mergeTrailCoordinates(seededBase, [[livePos.longitude, livePos.latitude]]),
+            flight
+        );
+
+        baseTrailCoordinates.current = initialTrail;
         liveTrailCoordinates.current = initialTrail;
+        lastTrailSyncMsRef.current = nowMs;
         setFlightTrailOnMap(initialTrail);
 
         const initialTrailStatus = {
@@ -163,14 +204,15 @@ const FlightMap = ({
             liveWaypointCount: initialTrail.length,
         };
 
+        // closeOnClick: false avoids Mapbox GL v3 layer-click races that immediately close & clear trails
         const popup = new mapboxgl.Popup({
             offset: 18,
             closeButton: true,
-            closeOnClick: true,
+            closeOnClick: false,
             maxWidth: '340px',
             className: 'aviation-mapbox-popup',
         })
-            .setLngLat([flight.longitude, flight.latitude])
+            .setLngLat([livePos.longitude, livePos.latitude])
             .setHTML(buildFlightPopupHtml(flight, { loadingRoute: true, trailStatus: initialTrailStatus }))
             .addTo(map.current);
 
@@ -181,6 +223,7 @@ const FlightMap = ({
             detailAbortRef.current?.abort();
             selectedFlightIcao.current = null;
             selectedFlightInfoCache.current = null;
+            baseTrailCoordinates.current = [];
             liveTrailCoordinates.current = [];
             apiTrailWaypointCount.current = 0;
             clearTrailOnMap();
@@ -200,7 +243,6 @@ const FlightMap = ({
                 fetchApiWithFailover(`/api/flight-track?icao24=${encodeURIComponent(icao)}`, requestOptions).catch(() => null),
             ]);
 
-            // Guard against race condition if user clicked another aircraft or closed popup while awaiting
             if (detailController.signal.aborted || selectedFlightIcao.current !== icao) return;
 
             selectedFlightInfoCache.current = flightInfo;
@@ -208,20 +250,31 @@ const FlightMap = ({
             const apiCoordinates = trackPathToCoordinates(trackPath);
             const latestPolled = getRecordedTrail(flightPositionHistory.current, icao);
             const latestFlight = validFlightsRef.current.find((f) => normalizeIcao24(f.icao24) === icao) || flight;
+            const latestKin = kinematicStatesRef.current.get(icao);
+            const latestLivePos = latestKin
+                ? evaluateKinematicState(latestKin, Date.now())
+                : { longitude: latestFlight.longitude, latitude: latestFlight.latitude };
 
-            const mergedCoordinates = mergeTrailCoordinates(
-                apiCoordinates,
-                latestPolled,
-                [[latestFlight.longitude, latestFlight.latitude]]
+            const mergedBase = apiCoordinates.length > 1
+                ? mergeTrailCoordinates(apiCoordinates, latestPolled, [[latestFlight.longitude, latestFlight.latitude]])
+                : ensureImmediateWakeTrail(
+                    mergeTrailCoordinates(latestPolled, [[latestFlight.longitude, latestFlight.latitude]]),
+                    latestFlight
+                );
+
+            const fullLiveTrail = mergeTrailCoordinates(
+                mergedBase,
+                [[latestLivePos.longitude, latestLivePos.latitude]]
             );
 
             apiTrailWaypointCount.current = apiCoordinates.length;
-            liveTrailCoordinates.current = mergedCoordinates;
-            setFlightTrailOnMap(mergedCoordinates);
+            baseTrailCoordinates.current = mergedBase;
+            liveTrailCoordinates.current = fullLiveTrail;
+            setFlightTrailOnMap(fullLiveTrail);
 
             const trailStatus = {
                 apiWaypointCount: apiCoordinates.length,
-                liveWaypointCount: mergedCoordinates.length,
+                liveWaypointCount: fullLiveTrail.length,
             };
 
             if (currentPopup.current?.isOpen()) {
@@ -234,16 +287,14 @@ const FlightMap = ({
                 );
             }
         } catch (err) {
-            if (!isCallerAbortError(err, detailController.signal)) {
-                console.error('[Popup] Failed to load extended flight details:', err);
-            }
+            if (isCallerAbortError(err, detailController.signal)) return;
         }
-    }, [clearTrailOnMap, setFlightTrailOnMap]);
+    }, [clearTrailOnMap, evaluateKinematicState, setFlightTrailOnMap]);
 
     const showEnhancedPopupRef = useRef(showEnhancedPopup);
     showEnhancedPopupRef.current = showEnhancedPopup;
 
-    // Expose imperative map actions (resetView, flyToFlight) to parent without window reload
+    // Expose imperative map actions (resetView, focusFlight, closePopup) to parent
     useEffect(() => {
         if (!mapActionsRef) return;
         mapActionsRef.current = {
@@ -334,10 +385,14 @@ const FlightMap = ({
                 id: 'flight-trails-glow',
                 type: 'line',
                 source: 'flight-trails',
+                layout: {
+                    'line-cap': 'round',
+                    'line-join': 'round',
+                },
                 paint: {
                     'line-color': '#38bdf8',
-                    'line-width': 5,
-                    'line-opacity': 0.22,
+                    'line-width': 6,
+                    'line-opacity': 0.32,
                 },
             });
 
@@ -351,8 +406,8 @@ const FlightMap = ({
                 },
                 paint: {
                     'line-color': '#34d399',
-                    'line-width': 2.5,
-                    'line-opacity': 0.9,
+                    'line-width': 2.8,
+                    'line-opacity': 0.95,
                 },
             });
 
@@ -396,6 +451,9 @@ const FlightMap = ({
                 instance.getCanvas().style.cursor = '';
             });
 
+            // Prevent canvas/control focus transitions from triggering browser-extension content scripts on zoom
+            instance.getCanvas()?.removeAttribute('tabindex');
+
             setIsMapLoaded(true);
             readAndEmitBounds();
         });
@@ -403,35 +461,49 @@ const FlightMap = ({
         instance.on('moveend', debouncedEmitBounds);
         instance.addControl(new mapboxgl.NavigationControl({ visualizePitch: true }), 'bottom-right');
 
+        const containerEl = mapContainer.current;
+        const preventCtrlFocus = (e) => {
+            if (e.target?.closest?.('.mapboxgl-ctrl-group button')) {
+                e.preventDefault();
+            }
+        };
+        containerEl?.addEventListener('mousedown', preventCtrlFocus);
+
         return () => {
+            containerEl?.removeEventListener('mousedown', preventCtrlFocus);
             if (boundsDebounceTimer) clearTimeout(boundsDebounceTimer);
             if (animationTimerRef.current) clearInterval(animationTimerRef.current);
+            detailAbortRef.current?.abort();
             instance.remove();
             map.current = null;
         };
     }, []);
 
-    // Click handler for aircraft markers on the map
+    // Unified map click handler: selects marker on hit, dismisses popup on empty map background click
     useEffect(() => {
         if (!isMapLoaded || !map.current) return;
 
-        const handleMarkerClick = (e) => {
-            const clickedIcao = normalizeIcao24(e.features?.[0]?.properties?.icao24);
-            if (!clickedIcao) return;
-
-            const flight = validFlightsRef.current.find(
-                (f) => normalizeIcao24(f.icao24) === clickedIcao
-            );
-            if (flight) {
-                onSelectAircraftRef.current?.(flight.icao24, flight.callsign || flight.icao24);
-                showEnhancedPopupRef.current?.(flight);
+        const instance = map.current;
+        const handleMapClick = (e) => {
+            const features = instance.queryRenderedFeatures(e.point, { layers: ['flight-markers'] });
+            if (features.length > 0) {
+                const clickedIcao = normalizeIcao24(features[0]?.properties?.icao24);
+                if (!clickedIcao) return;
+                const flight = validFlightsRef.current.find(
+                    (f) => normalizeIcao24(f.icao24) === clickedIcao
+                );
+                if (flight) {
+                    onSelectAircraftRef.current?.(flight.icao24, flight.callsign || flight.icao24);
+                    showEnhancedPopupRef.current?.(flight);
+                }
+            } else if (currentPopup.current?.isOpen()) {
+                currentPopup.current.remove();
             }
         };
 
-        const instance = map.current;
-        instance.on('click', 'flight-markers', handleMarkerClick);
+        instance.on('click', handleMapClick);
         return () => {
-            instance.off('click', 'flight-markers', handleMarkerClick);
+            instance.off('click', handleMapClick);
         };
     }, [isMapLoaded]);
 
@@ -459,39 +531,11 @@ const FlightMap = ({
             currentPopup.current.remove();
             suppressPopupCloseClear.current = false;
             selectedFlightIcao.current = null;
+            baseTrailCoordinates.current = [];
+            liveTrailCoordinates.current = [];
             clearTrailOnMap();
         }
     }, [isMapLoaded, selectedAircraft, clearTrailOnMap]);
-
-    // Compute current dead-reckoned + smoothly blended position for a single kinematic entry
-    const evaluateKinematicState = useCallback((state, nowMs) => {
-        const dtSec = Math.min(
-            MAX_EXTRAPOLATION_SECONDS,
-            Math.max(0, (nowMs - state.baseEpochMs) / 1000)
-        );
-
-        const projected = extrapolatePosition(
-            state.baseLat,
-            state.baseLon,
-            state.velocity,
-            state.track,
-            dtSec,
-            state.trackRate
-        );
-
-        const blendElapsed = nowMs - state.blendStartMs;
-        if (blendElapsed >= CORRECTION_BLEND_MS || (state.offsetLat === 0 && state.offsetLon === 0 && state.offsetTrack === 0)) {
-            return projected;
-        }
-
-        const t = Math.max(0, 1 - blendElapsed / CORRECTION_BLEND_MS);
-        const ease = t * t; // Smooth quadratic decay of residual poll error
-        return {
-            latitude: Math.max(-85, Math.min(85, projected.latitude + state.offsetLat * ease)),
-            longitude: wrapLongitude(projected.longitude + state.offsetLon * ease),
-            track: normalizeAngle(projected.track + state.offsetTrack * ease) ?? projected.track,
-        };
-    }, []);
 
     // Ingest new poll snapshot into spherical dead-reckoning state map
     useEffect(() => {
@@ -522,7 +566,6 @@ const FlightMap = ({
             const velocityMps = Number.isFinite(flight.velocity) ? flight.velocity : 0;
             const trackRate = Number.isFinite(flight.track_rate) ? flight.track_rate : 0;
 
-            // Compensate for upstream position age (bounded 0..10s) without client clock-skew sensitivity
             const posAgeSec = Number.isFinite(flight.time_position)
                 ? Math.max(0, Math.min(10, refServerSec - flight.time_position))
                 : 0;
@@ -546,7 +589,6 @@ const FlightMap = ({
                 const dLat = prevRendered.latitude - nextImmediate.latitude;
                 const dLon = wrapLongitude(prevRendered.longitude - nextImmediate.longitude);
 
-                // Smoothly blend small telemetry corrections; snap only if aircraft jumped > 3°
                 if (Math.abs(dLat) < 3 && Math.abs(dLon) < 3) {
                     offsetLat = dLat;
                     offsetLon = dLon;
@@ -572,25 +614,31 @@ const FlightMap = ({
 
         kinematicStatesRef.current = nextStates;
 
-        // Refresh open popup & live trail when active flight receives new poll data
+        // Refresh open popup & authoritative trail history when active flight receives new poll data
         const activeIcao = selectedFlightIcao.current;
         if (activeIcao && nextStates.has(activeIcao)) {
             const activeEntry = nextStates.get(activeIcao);
             const activeFlight = activeEntry.flight;
-            const newCoord = [activeFlight.longitude, activeFlight.latitude];
-            const lastCoord = liveTrailCoordinates.current[liveTrailCoordinates.current.length - 1];
+            const livePos = evaluateKinematicState(activeEntry, nowMs);
+            const newPolledCoord = [activeFlight.longitude, activeFlight.latitude];
+            const lastBase = baseTrailCoordinates.current[baseTrailCoordinates.current.length - 1];
 
             if (
-                !lastCoord ||
-                Math.abs(lastCoord[0] - newCoord[0]) > MIN_TRAIL_SEGMENT_DEGREES ||
-                Math.abs(lastCoord[1] - newCoord[1]) > MIN_TRAIL_SEGMENT_DEGREES
+                !lastBase ||
+                Math.abs(lastBase[0] - newPolledCoord[0]) >= MIN_TRAIL_SEGMENT_DEGREES ||
+                Math.abs(lastBase[1] - newPolledCoord[1]) >= MIN_TRAIL_SEGMENT_DEGREES
             ) {
-                liveTrailCoordinates.current = [
-                    ...liveTrailCoordinates.current.slice(-119),
-                    newCoord,
+                baseTrailCoordinates.current = [
+                    ...baseTrailCoordinates.current.slice(-399),
+                    newPolledCoord,
                 ];
-                setFlightTrailOnMap(liveTrailCoordinates.current);
             }
+
+            liveTrailCoordinates.current = mergeTrailCoordinates(
+                baseTrailCoordinates.current,
+                [[livePos.longitude, livePos.latitude]]
+            );
+            setFlightTrailOnMap(liveTrailCoordinates.current);
 
             if (currentPopup.current?.isOpen()) {
                 currentPopup.current.setHTML(
@@ -609,7 +657,7 @@ const FlightMap = ({
         }
     }, [validFlights, sourceTimestampSec, isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTrailStatusInPopup]);
 
-    // Throttled 20 Hz kinematic render loop (pauses automatically when browser tab is hidden)
+    // Throttled 20 Hz kinematic render loop — moves symbols, anchors popup, and extends live trail tip
     useEffect(() => {
         if (!isMapLoaded || !map.current) return;
 
@@ -638,9 +686,25 @@ const FlightMap = ({
                     },
                 });
 
-                // Keep open popup smoothly anchored to the moving aircraft
-                if (activeIcao === icao && currentPopup.current?.isOpen()) {
-                    currentPopup.current.setLngLat([pos.longitude, pos.latitude]);
+                if (activeIcao === icao) {
+                    if (currentPopup.current?.isOpen()) {
+                        currentPopup.current.setLngLat([pos.longitude, pos.latitude]);
+                    }
+
+                    // Smoothly extend the live trail tip up to the moving aircraft every TRAIL_HEAD_SYNC_MS
+                    if (
+                        baseTrailCoordinates.current.length > 0 &&
+                        nowMs - lastTrailSyncMsRef.current >= TRAIL_HEAD_SYNC_MS
+                    ) {
+                        lastTrailSyncMsRef.current = nowMs;
+                        const updatedLive = mergeTrailCoordinates(
+                            baseTrailCoordinates.current,
+                            [[pos.longitude, pos.latitude]]
+                        );
+                        liveTrailCoordinates.current = updatedLive;
+                        setFlightTrailOnMap(updatedLive);
+                        updateTrailStatusInPopup();
+                    }
                 }
             });
 
@@ -658,7 +722,7 @@ const FlightMap = ({
                 clearInterval(animationTimerRef.current);
             }
         };
-    }, [isMapLoaded, evaluateKinematicState]);
+    }, [isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTrailStatusInPopup]);
 
     return (
         <div className="flight-map-wrapper">

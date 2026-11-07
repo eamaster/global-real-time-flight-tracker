@@ -16,7 +16,8 @@ const flightUtils = require('./flightUtils');
 const openskyApi = require('./openskyApi');
 
 const ADSB_LOL_BASE = 'https://api.adsb.lol';
-const USER_AGENT = 'global-flight-tracker-api/2.1';
+const ADSB_TRACE_BASE = 'https://globe.adsb.lol/data/traces';
+const USER_AGENT = 'global-flight-tracker-api/2.2';
 
 const TILE_CACHE_TTL_MS = 12_000;
 const BBOX_CACHE_TTL_MS = 10_000;
@@ -24,8 +25,8 @@ const STALE_GRACE_TTL_MS = 90_000;            // Serve recent flights on transie
 const SEARCH_CACHE_TTL_MS = 15_000;
 const INFO_CACHE_HIT_TTL_MS = 3_600_000;      // 1 hour
 const INFO_CACHE_MISS_TTL_MS = 180_000;       // 3 minutes
-const TRACK_CACHE_HIT_TTL_MS = 300_000;       // 5 minutes
-const TRACK_CACHE_EMPTY_TTL_MS = 60_000;      // 1 minute
+const TRACK_CACHE_HIT_TTL_MS = 45_000;        // 45 seconds so recent trail points stay fresh
+const TRACK_CACHE_EMPTY_TTL_MS = 20_000;      // 20 seconds
 const CIRCUIT_BREAKER_COOLDOWN_MS = 300_000;  // 5 minutes when OpenSky blocks edge POPs
 const ADSB_RATE_LIMIT_COOLDOWN_MS = 12_000;   // 12 seconds backoff if adsb.lol returns HTTP 429
 
@@ -412,25 +413,16 @@ function createFlightService(options = {}) {
         const rawData = await fetchOpenSkyJson(url, headers, remainingMs);
         const rawStates = rawData?.states ?? [];
         const now = Math.floor(Date.now() / 1000);
-        const { flights: validFlights, stats } = flightUtils.processFlightStates(rawStates, now);
+        const { flights: validFlights } = flightUtils.processFlightStates(rawStates, now);
         const flights = flightUtils.dedupeAndLimitFlights(validFlights);
 
         return {
             flights,
             _fallback: false,
-            _source: 'opensky',
             _message: null,
             _meta: {
-                rawStateCount: rawStates.length,
-                validCoordinateCount: rawStates.length - stats.invalidCoord,
-                filteredCount: flights.length,
-                totalBeforeCap: validFlights.length,
-                rejections: stats,
-                bbox: { minLat, minLon, maxLat, maxLon },
                 coverageMode: 'local',
-                authUsed: !!headers.Authorization,
                 sourceTimestamp: rawData?.time ?? now,
-                serverTimestamp: Date.now(),
             },
             timestamp: Date.now(),
         };
@@ -560,8 +552,8 @@ function createFlightService(options = {}) {
     };
 
     /**
-     * /api/flight-track: returns OpenSky historical/live waypoints quickly,
-     * failing fast when OpenSky is unreachable so live client trail renders immediately.
+     * /api/flight-track: fetches real takeoff-to-present ADS-B trace waypoints first
+     * (works reliably on Cloudflare Workers edge POPs) and falls back to OpenSky tracks if needed.
      */
     const getFlightTrack = async (icao24) => {
         const icao = openskyApi.normalizeIcao24(icao24);
@@ -572,12 +564,22 @@ function createFlightService(options = {}) {
             return { status: 200, body: cached };
         }
 
-        if (isOpenSkyCircuitOpen()) {
-            return { status: 200, body: openskyApi.emptyTrackResponse(icao) };
-        }
-
         return coalesce(`track:${icao}`, async () => {
-            const { track } = await openskyApi.fetchOpenSkyTrack(icao, openSkyClient);
+            const suffix = icao.slice(-2);
+            const [fullTrace, recentTrace] = await Promise.all([
+                fetchJsonWithTimeout(`${ADSB_TRACE_BASE}/${suffix}/trace_full_${icao}.json`, {}, detailTimeoutMs).catch(() => null),
+                fetchJsonWithTimeout(`${ADSB_TRACE_BASE}/${suffix}/trace_recent_${icao}.json`, {}, detailTimeoutMs).catch(() => null),
+            ]);
+
+            let track = flightUtils.parseAdsbTraceToTrack(icao, fullTrace, recentTrace);
+
+            if ((!Array.isArray(track?.path) || track.path.length < 2) && !isOpenSkyCircuitOpen()) {
+                const osResult = await openskyApi.fetchOpenSkyTrack(icao, openSkyClient);
+                if (Array.isArray(osResult?.track?.path) && osResult.track.path.length > (track?.path?.length || 0)) {
+                    track = osResult.track;
+                }
+            }
+
             const hasPoints = Array.isArray(track?.path) && track.path.length > 1;
             trackCache.set(icao, track, hasPoints ? TRACK_CACHE_HIT_TTL_MS : TRACK_CACHE_EMPTY_TTL_MS);
             return { status: 200, body: track };
@@ -693,33 +695,22 @@ function createFlightService(options = {}) {
     };
 
     /**
-     * /api/diagnostics: upstream connectivity & circuit status probe.
+     * Minimal service health check without exposing internal credentials or upstream URLs.
      */
     const getDiagnostics = async () => {
-        const creds = getCredentials() || {};
-        const results = {
+        const started = Date.now();
+        let upstreamReachable = false;
+        try {
+            const res = await requestWithTimeout(`${ADSB_LOL_BASE}/v2/lat/51/lon/10/dist/25`, {}, DEFAULT_DIAGNOSTICS_TIMEOUT_MS, false);
+            upstreamReachable = Boolean(res.ok);
+        } catch (_) {
+            upstreamReachable = false;
+        }
+        return {
+            status: upstreamReachable ? 'ok' : 'degraded',
+            latencyMs: Date.now() - started,
             timestamp: Date.now(),
-            authConfigured: !!(creds.clientId && creds.clientSecret),
-            openSkyCircuitOpen: isOpenSkyCircuitOpen(),
-            adsbCoolingDown: isAdsbCoolingDown(),
         };
-
-        const probe = async (label, url, init = {}) => {
-            const started = Date.now();
-            try {
-                const res = await requestWithTimeout(url, init, DEFAULT_DIAGNOSTICS_TIMEOUT_MS, false);
-                results[label] = { ok: res.ok, status: res.status, ms: Date.now() - started };
-            } catch (err) {
-                results[label] = { ok: false, error: err?.message || String(err), ms: Date.now() - started };
-            }
-        };
-
-        await Promise.all([
-            probe('adsbLol', `${ADSB_LOL_BASE}/v2/lat/51/lon/10/dist/100`),
-            probe('openskyPublic', `${openskyApi.OPENSKY_API_BASE}/states/all?lamin=48&lomin=8&lamax=52&lomax=12`),
-        ]);
-
-        return results;
     };
 
     return {

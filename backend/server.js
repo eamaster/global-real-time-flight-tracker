@@ -22,21 +22,11 @@ const flightService = createFlightService({
     preferAdsbPrimary: false,
 });
 
-// Health & API discovery
+// Health check
 app.get('/', (_req, res) => {
-    const authConfigured = !!(process.env.OPENSKY_CLIENT_ID && process.env.OPENSKY_CLIENT_SECRET);
     res.json({
         status: 'ok',
         service: 'Global Real-Time Flight Tracker API',
-        authConfigured,
-        openSkyCircuitOpen: flightService.isOpenSkyCircuitOpen(),
-        endpoints: {
-            'GET /api/flights?lat_min&lon_min&lat_max&lon_max': 'Real-time flights for any viewport zoom',
-            'GET /api/search?q=<callsign|icao24|reg>': 'Global live flight search',
-            'GET /api/flight-track?icao24=<hex>': 'Aircraft trajectory waypoints',
-            'GET /api/flight-info?icao24=<hex>': 'Departure/arrival route & aircraft metadata',
-            'GET /api/diagnostics': 'Upstream provider health check',
-        },
     });
 });
 

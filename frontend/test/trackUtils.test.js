@@ -12,6 +12,8 @@ import {
     formatVerticalRate,
     getCompassDirection,
     quantizeBounds,
+    ensureImmediateWakeTrail,
+    buildTrailGeoJson,
 } from '../src/utils/trackUtils.js';
 import { buildFlightPopupHtml } from '../src/utils/popupBuilder.js';
 import {
@@ -94,6 +96,24 @@ test('escapeHtml and buildFlightPopupHtml sanitize untrusted strings against XSS
 
     const q = quantizeBounds({ lat_min: 48.12, lon_min: 8.34, lat_max: 51.78, lon_max: 12.11 });
     assert.deepEqual(q, { lat_min: 48, lon_min: 8, lat_max: 52, lon_max: 12.5 });
+});
+
+test('ensureImmediateWakeTrail & buildTrailGeoJson render immediate wake and split antimeridian crossings', () => {
+    const seeded = ensureImmediateWakeTrail(
+        [[10.0, 50.0]],
+        { longitude: 10.0, latitude: 50.0, velocity: 240, true_track: 90 }
+    );
+    assert.equal(seeded.length, 2);
+    assert.ok(seeded[0][0] < 10.0 && Math.abs(seeded[0][1] - 50.0) < 0.01);
+
+    const normalGeo = buildTrailGeoJson(seeded);
+    assert.equal(normalGeo.features.length, 1);
+    assert.equal(normalGeo.features[0].geometry.type, 'LineString');
+
+    const datelineGeo = buildTrailGeoJson([[179.6, 35.0], [179.9, 35.1], [-179.8, 35.2], [-179.4, 35.3]]);
+    assert.equal(datelineGeo.features.length, 1);
+    assert.equal(datelineGeo.features[0].geometry.type, 'MultiLineString');
+    assert.equal(datelineGeo.features[0].geometry.coordinates.length, 2);
 });
 
 test('apiClient isolates per-attempt timeouts from caller AbortController and fails over cleanly', async () => {

@@ -56,18 +56,24 @@ test('flightUtils.parseAndNormalizeBbox supports local, regional, and world zoom
     assert.equal(world.bbox.isOverview, true);
 });
 
-test('flightUtils.computeAdsbQueryTiles uses 1 wide-radius query for regional views and <=2 macro tiles globally', () => {
+test('flightUtils.computeAdsbQueryTiles caps query radii to keep Worker CPU <10ms across all zoom levels', () => {
     const localPlan = flightUtils.computeAdsbQueryTiles(50, 52, 8, 11);
     assert.equal(localPlan.mode, 'local');
     assert.equal(localPlan.tiles.length, 1);
     assert.ok(localPlan.tiles[0].radiusNm <= flightUtils.ADSB_LOL_MAX_RADIUS_NM);
 
-    // Continental Europe fits in 1 wide-radius query instead of 8 burst tiles (prevents HTTP 429)
-    const regionalPlan = flightUtils.computeAdsbQueryTiles(38, 60, -8, 28);
-    assert.equal(regionalPlan.mode, 'regional');
-    assert.equal(regionalPlan.tiles.length, 1);
-    assert.ok(regionalPlan.tiles[0].radiusNm > flightUtils.ADSB_LOL_MAX_RADIUS_NM);
-    assert.ok(regionalPlan.tiles[0].radiusNm <= flightUtils.ADSB_LOL_MAX_DIST_NM);
+    // Medium regional view (Central Europe) uses 1 compact <=650nm query
+    const mediumRegionalPlan = flightUtils.computeAdsbQueryTiles(46, 54, 4, 16);
+    assert.equal(mediumRegionalPlan.mode, 'regional');
+    assert.equal(mediumRegionalPlan.tiles.length, 1);
+    assert.ok(mediumRegionalPlan.tiles[0].radiusNm > flightUtils.ADSB_LOL_MAX_RADIUS_NM);
+    assert.ok(mediumRegionalPlan.tiles[0].radiusNm <= flightUtils.ADSB_LOL_MAX_DIST_NM);
+
+    // Full continental Europe uses 2 compact 550nm circles instead of a multi-MB 2500nm payload
+    const continentalPlan = flightUtils.computeAdsbQueryTiles(38, 60, -8, 28);
+    assert.equal(continentalPlan.mode, 'regional');
+    assert.equal(continentalPlan.tiles.length, 2);
+    assert.ok(continentalPlan.tiles.every((t) => t.radiusNm <= flightUtils.ADSB_LOL_MAX_DIST_NM));
 
     const worldPlan = flightUtils.computeAdsbQueryTiles(-60, 75, -180, 180);
     assert.equal(worldPlan.mode, 'overview');
@@ -177,7 +183,8 @@ test('flightService caches tiles, coalesces requests, trips OpenSky circuit on f
 
     const first = await service.getFlights({ lat_min: '50', lon_min: '8', lat_max: '52', lon_max: '11' });
     assert.equal(first.status, 200);
-    assert.equal(first.body._source, 'adsb_lol');
+    assert.equal(first.body._source, undefined);
+    assert.equal(first.body._meta.authUsed, undefined);
     assert.equal(first.body.flights.length, 1);
     assert.equal(first.body.flights[0].origin_country, 'United States');
     assert.equal(service.isOpenSkyCircuitOpen(), true);
@@ -196,6 +203,57 @@ test('flightService caches tiles, coalesces requests, trips OpenSky circuit on f
     assert.equal(searchRes.status, 200);
     assert.equal(searchRes.body.flights.length, 1);
     assert.equal(searchRes.body.flights[0].icao24, 'aabbef');
+});
+
+test('parseAdsbTraceToTrack & service.getFlightTrack extract active leg takeoff-to-present waypoints', async () => {
+    const fullPayload = {
+        icao: '4bb0ec',
+        timestamp: 1_700_000_000,
+        trace: [
+            // Older previous leg (should be trimmed by leg break flag = 2)
+            [0, 41.27, 28.75, 'ground', 12, 90, 0, 0, { flight: 'THY1OLD ' }],
+            [600, 42.10, 27.50, 24000, 430, 300, 0, 0, null],
+            // Active leg starts at +7200s with leg flag bit 2 set
+            [7200, 41.275, 28.751, 'ground', 18, 355, 2, 0, { flight: 'THY7RN  ' }],
+            [7500, 41.80, 28.10, 12000, 340, 310, 0, 0, null],
+            [8100, 44.50, 23.20, 34000, 470, 305, 0, 0, null],
+        ],
+    };
+    const recentPayload = {
+        icao: '4bb0ec',
+        timestamp: 1_700_008_100,
+        trace: [
+            [0, 44.50, 23.20, 34000, 470, 305, 0, 0, null],
+            [120, 45.10, 22.10, 34000, 472, 304, 0, 0, null],
+        ],
+    };
+
+    const parsed = flightUtils.parseAdsbTraceToTrack('4BB0EC', fullPayload, recentPayload);
+    assert.equal(parsed.icao24, '4bb0ec');
+    assert.equal(parsed.callsign, 'THY7RN');
+    assert.equal(parsed.path.length, 4);
+    assert.equal(parsed.path[0][5], true); // Takeoff roll on ground
+    assert.equal(parsed.path[3][1], 45.10);
+    assert.equal(parsed.path[3][2], 22.10);
+
+    const trackService = createFlightService({
+        fetchImpl: async (url) => {
+            const s = String(url);
+            if (s.includes('trace_full_4bb0ec.json')) {
+                return { ok: true, status: 200, json: async () => fullPayload };
+            }
+            if (s.includes('trace_recent_4bb0ec.json')) {
+                return { ok: true, status: 200, json: async () => recentPayload };
+            }
+            return { ok: false, status: 404, json: async () => ({}) };
+        },
+        preferAdsbPrimary: true,
+    });
+
+    const res = await trackService.getFlightTrack('4bb0ec');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.path.length, 4);
+    assert.equal(res.body.callsign, 'THY7RN');
 });
 
 test('flightService aborts stalled JSON body streams within timeout budget and serves stale cache on 429', async () => {

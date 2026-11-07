@@ -16,35 +16,33 @@ const MIN_ALTITUDE_M = 30;               // ~100 ft — keeps final-approach & h
 const MIN_SPEED_MPS = 15;                // ~29 kts — keeps slow climbs/helicopters while excluding parked aircraft
 const MAX_POSITION_AGE_S = 300;          // 5 minutes
 const MAX_BBOX_DEGREES = 80;             // Max span for single OpenSky bbox query
-const OVERVIEW_BBOX_THRESHOLD_DEG = 80;  // Switch to global macro-sector overview above this span
+const OVERVIEW_BBOX_THRESHOLD_DEG = 80;  // Switch to global corridor overview above this span
 const ADSB_LOL_MAX_RADIUS_NM = 250;      // Local high-density point radius (nm)
-const ADSB_LOL_MAX_DIST_NM = 2500;       // Max wide-area radius supported by /v2/lat/{lat}/lon/{lon}/dist/{dist}
-const MAX_ADSB_TILES = 2;                // Strict cap (<=2 subrequests) to avoid adsb.lol 429s & Worker connection queueing
-const MAX_RETURNED_FLIGHTS = 1600;       // Cap payload size & Worker CPU time at wide zoom levels
+const ADSB_LOL_MAX_DIST_NM = 650;        // Safe wide-area radius cap (<300 KB JSON, stays well within Worker 10ms CPU limit)
+const OVERVIEW_HUB_RADIUS_NM = 300;      // Corridor radius for global zoom hubs
+const MAX_ADSB_TILES = 3;                // Strict cap (<=3 subrequests) to avoid 429s & Worker connection queueing
+const MAX_RETURNED_FLIGHTS = 450;        // Compact response payload (~90 KB) for fast transfer on zoom changes
 const EARTH_RADIUS_NM = 3440.065;        // Mean Earth radius in nautical miles
 
 /**
- * Curated wide-area macro sectors (2500nm radius each) for global/hemisphere zoom levels.
- * Fixed coordinates maximize Cloudflare Edge Cache & isolate cache hit rates across all users
- * while requiring at most 2 upstream subrequests for the entire visible globe.
+ * Curated global aviation corridor centers (300nm radius each) for wide/world zoom levels.
+ * Compact radius avoids multi-megabyte upstream JSON payloads and Worker CPU timeouts,
+ * while fixed coordinates maximize Cloudflare Edge Cache hit rates across all users.
  */
 const GLOBAL_MACRO_SECTORS = [
-    { id: 'emea',     lat:  42.0, lon:   18.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // Europe, UK, Med, North Africa, Middle East
-    { id: 'americas', lat:  34.0, lon:  -92.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // North, Central & northern South America
-    { id: 'apac',     lat:  25.0, lon:  118.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // East Asia, China, Japan, SE Asia, India
-    { id: 'south',    lat: -25.0, lon:  135.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // Australia, New Zealand & Southern Ocean
-    { id: 'latam',    lat: -22.0, lon:  -56.0, radiusNm: ADSB_LOL_MAX_DIST_NM }, // South America southern cone & Brazil
+    { id: 'eu-west',   lat: 50.5, lon:   4.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // London / Paris / Amsterdam / Frankfurt
+    { id: 'eu-east',   lat: 44.0, lon:  21.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Central-East Europe / Istanbul corridor
+    { id: 'us-east',   lat: 40.0, lon: -77.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // New York / Washington / Chicago / Toronto
+    { id: 'us-west',   lat: 35.5, lon: -118.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Los Angeles / San Francisco / Southwest
+    { id: 'me-gulf',   lat: 25.3, lon:  53.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Dubai / Doha / Abu Dhabi / Gulf corridor
+    { id: 'asia-east', lat: 34.5, lon: 135.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Tokyo / Osaka / Seoul corridor
+    { id: 'asia-se',   lat:  5.0, lon: 102.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Singapore / Kuala Lumpur / Bangkok
+    { id: 'asia-in',   lat: 22.0, lon:  77.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Mumbai / Delhi corridor
+    { id: 'au-east',   lat: -33.5, lon: 150.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Sydney / Melbourne / Brisbane
+    { id: 'latam',     lat: -23.0, lon: -46.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Sao Paulo / Rio de Janeiro
 ];
 
-/**
- * Curated global aviation corridor centers (250nm radius each) used for cold-cache prefix search seeding.
- */
-const GLOBAL_AVIATION_HUBS = [
-    { id: 'eu-west',   lat: 50.8, lon:   3.5 }, // London / Paris / Amsterdam / Brussels / Frankfurt
-    { id: 'us-ne',     lat: 40.7, lon: -75.5 }, // New York / Washington / Boston / Toronto
-    { id: 'me-gulf',   lat: 25.3, lon:  53.0 }, // Dubai / Doha / Abu Dhabi / Riyadh
-    { id: 'asia-east', lat: 35.2, lon: 137.0 }, // Tokyo / Osaka / Nagoya
-];
+const GLOBAL_AVIATION_HUBS = GLOBAL_MACRO_SECTORS;
 
 /**
  * Maps OpenSky numeric aircraft category codes to readable descriptions.
@@ -288,11 +286,12 @@ const bboxCenterAndRadiusNm = (minLat, maxLat, minLon, maxLon) => {
 };
 
 /**
- * Plan quantized adsb.lol query tiles (strictly <= MAX_ADSB_TILES = 2 subrequests):
+ * Plan quantized adsb.lol query tiles (strictly <= MAX_ADSB_TILES = 3 subrequests):
  * - Local (<= 250nm): 1 quantized point query (0.5° grid, 25nm radius steps)
- * - Regional (250nm..2500nm, e.g. Europe or USA): 1 wide-radius query (2° grid, 100nm steps)
- * - Extreme regional (> 2500nm diagonal) or Global overview (> 80° span): at most 2 macro queries
- * Keeping subrequests to 1–2 eliminates adsb.lol HTTP 429 burst throttling and Worker connection queueing.
+ * - Medium Regional (250nm..650nm): 1 compact wide-radius query (1° grid, 50nm steps)
+ * - Large Continental (650nm..80° span): 2 balanced 550nm circles
+ * - Global overview (> 80° span): up to 3 compact 300nm corridor hubs
+ * Capping circle radii keeps upstream payloads compact (< 400 KB) and Worker CPU well within 10ms.
  */
 const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
     const width = Math.abs(maxLon - minLon);
@@ -300,9 +299,15 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
     const centerLat = (minLat + maxLat) / 2;
     const centerLon = (minLon + maxLon) / 2;
 
-    // 1. Wide / Global overview (> 80°): pick at most MAX_ADSB_TILES (2) fixed 2500nm macro sectors
+    // 1. Wide / Global overview (> 80°): pick up to MAX_ADSB_TILES (3) compact 300nm corridor hubs inside/near bbox
     if (width > OVERVIEW_BBOX_THRESHOLD_DEG || height > OVERVIEW_BBOX_THRESHOLD_DEG) {
-        const ranked = GLOBAL_MACRO_SECTORS
+        const margin = 8;
+        const inView = GLOBAL_MACRO_SECTORS.filter(
+            (s) => s.lat >= (minLat - margin) && s.lat <= (maxLat + margin) &&
+                   s.lon >= (minLon - margin) && s.lon <= (maxLon + margin)
+        );
+        const pool = inView.length > 0 ? inView : GLOBAL_MACRO_SECTORS;
+        const ranked = pool
             .map((sector) => ({
                 sector,
                 distNm: greatCircleDistanceNm(centerLat, centerLon, sector.lat, sector.lon),
@@ -339,13 +344,12 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
         };
     }
 
-    // 3. Regional / Continental viewport (250nm < neededNm <= 2500nm): 1 wide-radius query!
-    // Add +100nm buffer to absorb 2° center quantization (~85nm max shift) while boosting cache hit rate.
+    // 3. Medium Regional viewport (250nm < neededNm <= 650nm): 1 compact wide-radius query
     if (single.neededNm <= ADSB_LOL_MAX_DIST_NM) {
-        const qLat = Math.max(-85, Math.min(85, Math.round(single.centerLat / 2) * 2));
-        const qLon = Math.max(-180, Math.min(180, Math.round(single.centerLon / 2) * 2));
-        const bufferedRadius = Math.min(ADSB_LOL_MAX_DIST_NM, single.neededNm + 100);
-        const qRadius = Math.min(ADSB_LOL_MAX_DIST_NM, Math.ceil(bufferedRadius / 100) * 100);
+        const qLat = Math.max(-85, Math.min(85, Math.round(single.centerLat)));
+        const qLon = Math.max(-180, Math.min(180, Math.round(single.centerLon)));
+        const bufferedRadius = Math.min(ADSB_LOL_MAX_DIST_NM, single.neededNm + 50);
+        const qRadius = Math.min(ADSB_LOL_MAX_DIST_NM, Math.ceil(bufferedRadius / 50) * 50);
         return {
             mode: 'regional',
             tiles: [{
@@ -357,28 +361,29 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
         };
     }
 
-    // 4. Very large equatorial regional box (neededNm > 2500nm within <=80° span): split into 2 halves
+    // 4. Large Continental viewport (neededNm > 650nm within <=80° span): 2 balanced 550nm circles
     const splitHorizontally = width >= height;
     const halves = splitHorizontally
         ? [
-            { lat: centerLat, lon: minLon + width * 0.25 },
-            { lat: centerLat, lon: minLon + width * 0.75 },
+            { lat: centerLat, lon: minLon + width * 0.27 },
+            { lat: centerLat, lon: minLon + width * 0.73 },
         ]
         : [
-            { lat: minLat + height * 0.25, lon: centerLon },
-            { lat: minLat + height * 0.75, lon: centerLon },
+            { lat: minLat + height * 0.27, lon: centerLon },
+            { lat: minLat + height * 0.73, lon: centerLon },
         ];
 
+    const continentalRadius = 550;
     return {
         mode: 'regional',
-        tiles: halves.slice(0, MAX_ADSB_TILES).map((pt) => {
+        tiles: halves.slice(0, 2).map((pt) => {
             const qLat = Math.max(-85, Math.min(85, Math.round(pt.lat / 2) * 2));
             const qLon = Math.max(-180, Math.min(180, Math.round(pt.lon / 2) * 2));
             return {
-                key: `reg:${qLat}:${qLon}:${ADSB_LOL_MAX_DIST_NM}`,
+                key: `reg:${qLat}:${qLon}:${continentalRadius}`,
                 lat: qLat,
                 lon: qLon,
-                radiusNm: ADSB_LOL_MAX_DIST_NM,
+                radiusNm: continentalRadius,
             };
         }),
     };
@@ -501,43 +506,151 @@ const dedupeAndLimitFlights = (flights, maxCount = MAX_RETURNED_FLIGHTS) => {
     return unique.slice(0, maxCount);
 };
 
+const MAX_TRACK_WAYPOINTS = 350;
+const LEG_BREAK_GAP_SECONDS = 2_700; // 45-minute silence marks a new flight leg
+
+/**
+ * Convert globe.adsb.lol trace payloads (trace_full + trace_recent) into our unified
+ * OpenSky-compatible track schema: { icao24, callsign, startTime, endTime, path },
+ * where each path item is [timeSec, lat, lon, baroAltMeters, trueTrackDeg, onGround].
+ */
+const parseAdsbTraceToTrack = (icao24, fullPayload, recentPayload = null) => {
+    const normalizedIcao = String(icao24 || '').trim().toLowerCase();
+    const rawEntries = [];
+    let callsign = null;
+
+    const collectFromPayload = (payload) => {
+        if (!payload || !Array.isArray(payload.trace)) return;
+        const baseTs = Number(payload.timestamp) || 0;
+        for (const pt of payload.trace) {
+            if (!Array.isArray(pt) || pt.length < 6) continue;
+            const lat = pt[1];
+            const lon = pt[2];
+            if (!isValidCoord(lon, lat)) continue;
+
+            const timeSec = Math.round(baseTs + (Number(pt[0]) || 0));
+            const onGround = pt[3] === 'ground';
+            const baroAltM = typeof pt[3] === 'number' && Number.isFinite(pt[3])
+                ? Math.round(pt[3] * 0.3048)
+                : null;
+            const track = typeof pt[5] === 'number' && Number.isFinite(pt[5])
+                ? normalizeDegrees(pt[5])
+                : null;
+            const flags = Number(pt[6]) || 0;
+            const metaObj = pt[8] && typeof pt[8] === 'object' ? pt[8] : null;
+            if (metaObj?.flight && typeof metaObj.flight === 'string' && metaObj.flight.trim()) {
+                callsign = metaObj.flight.trim();
+            }
+
+            rawEntries.push({
+                timeSec,
+                lat,
+                lon,
+                baroAltM,
+                track,
+                onGround,
+                isNewLeg: (flags & 2) !== 0,
+            });
+        }
+    };
+
+    collectFromPayload(fullPayload);
+    collectFromPayload(recentPayload);
+
+    if (rawEntries.length === 0) {
+        return { icao24: normalizedIcao, callsign: null, startTime: null, endTime: null, path: [] };
+    }
+
+    rawEntries.sort((a, b) => a.timeSec - b.timeSec);
+
+    // Deduplicate identical timestamps and locate the start of the active flight leg
+    const deduped = [];
+    for (const item of rawEntries) {
+        const prev = deduped[deduped.length - 1];
+        if (prev && prev.timeSec === item.timeSec) {
+            deduped[deduped.length - 1] = { ...item, isNewLeg: prev.isNewLeg || item.isNewLeg };
+        } else {
+            deduped.push(item);
+        }
+    }
+
+    let legStartIdx = 0;
+    for (let i = 1; i < deduped.length; i++) {
+        const gapSec = deduped[i].timeSec - deduped[i - 1].timeSec;
+        if (deduped[i].isNewLeg || gapSec > LEG_BREAK_GAP_SECONDS) {
+            legStartIdx = i;
+        }
+    }
+
+    const activeLeg = deduped.slice(legStartIdx);
+    let sampled = activeLeg;
+
+    if (activeLeg.length > MAX_TRACK_WAYPOINTS) {
+        const tailKeep = 45;
+        const headPool = activeLeg.slice(0, activeLeg.length - tailKeep);
+        const tail = activeLeg.slice(-tailKeep);
+        const targetHead = MAX_TRACK_WAYPOINTS - tailKeep;
+        const stride = Math.max(1, Math.floor(headPool.length / targetHead));
+
+        const reduced = [headPool[0]];
+        for (let i = 1; i < headPool.length - 1; i++) {
+            const prevKept = reduced[reduced.length - 1];
+            const curr = headPool[i];
+            const trackDiff = (prevKept.track != null && curr.track != null)
+                ? Math.min(Math.abs(curr.track - prevKept.track), 360 - Math.abs(curr.track - prevKept.track))
+                : 0;
+            if (i % stride === 0 || trackDiff >= 6) {
+                reduced.push(curr);
+            }
+        }
+        if (headPool.length > 1) {
+            reduced.push(headPool[headPool.length - 1]);
+        }
+        sampled = [...reduced.slice(0, targetHead), ...tail];
+    }
+
+    const path = sampled.map((e) => [e.timeSec, e.lat, e.lon, e.baroAltM, e.track, e.onGround]);
+    return {
+        icao24: normalizedIcao,
+        callsign,
+        startTime: sampled[0]?.timeSec ?? null,
+        endTime: sampled[sampled.length - 1]?.timeSec ?? null,
+        path,
+    };
+};
+
 /**
  * Build a flights API payload from adsb.lol aircraft array(s) filtered to the requested bbox.
  */
 const buildAdsbLolResponse = (aircraft, minLat, maxLat, minLon, maxLon, extraMeta = {}) => {
     const now = Math.floor(Date.now() / 1000);
-    const inBbox = (ac) => {
-        const lat = ac?.lat ?? ac?.lastPosition?.lat;
-        const lon = ac?.lon ?? ac?.lastPosition?.lon;
+    // Fast pre-filter before full object allocation to keep Worker CPU < 3ms on dense sectors
+    const isAirborneInBbox = (ac) => {
+        if (!ac || ac.alt_baro === 'ground' || ac.alt_baro === 0) return false;
+        if (typeof ac.alt_baro === 'number' && ac.alt_baro < 100) return false;
+        if (typeof ac.gs === 'number' && ac.gs < 29) return false;
+        const lat = ac.lat ?? ac.lastPosition?.lat;
+        const lon = ac.lon ?? ac.lastPosition?.lon;
         return Number.isFinite(lat) && Number.isFinite(lon) &&
             lat >= minLat && lat <= maxLat &&
             lon >= minLon && lon <= maxLon;
     };
 
     const transformed = (aircraft || [])
-        .filter(inBbox)
+        .filter(isAirborneInBbox)
         .map((ac) => adsbLolToFlightObject(ac, now))
         .filter(Boolean);
 
-    const { flights: validFlights, stats } = filterFlightObjects(transformed, now);
+    const { flights: validFlights } = filterFlightObjects(transformed, now);
     const flights = dedupeAndLimitFlights(validFlights, MAX_RETURNED_FLIGHTS);
 
     return {
         flights,
         _fallback: false,
-        _source: 'adsb_lol',
         _message: null,
         _meta: {
-            rawStateCount: transformed.length,
-            validCoordinateCount: transformed.length - stats.invalidCoord,
-            filteredCount: flights.length,
-            totalBeforeCap: validFlights.length,
-            rejections: stats,
-            bbox: { minLat, minLon, maxLat, maxLon },
-            authUsed: false,
+            coverageMode: extraMeta.coverageMode || 'local',
             sourceTimestamp: now,
-            serverTimestamp: Date.now(),
-            ...extraMeta,
         },
         timestamp: Date.now(),
     };
@@ -594,23 +707,15 @@ const generateFallbackFlights = (minLat, maxLat, minLon, maxLon) => {
         ]);
     }
 
-    const { flights, stats } = processFlightStates(sampleFlights, now);
+    const { flights } = processFlightStates(sampleFlights, now);
 
     return {
         flights,
         _fallback: true,
-        _source: 'enhanced_sample',
         _message: 'Live ADS-B feeds temporarily unreachable. Showing simulated flights.',
         _meta: {
-            rawStateCount: sampleFlights.length,
-            validCoordinateCount: sampleFlights.length - stats.invalidCoord,
-            filteredCount: flights.length,
-            rejections: stats,
-            bbox: { minLat, minLon, maxLat, maxLon },
-            authUsed: false,
             coverageMode: 'fallback',
             sourceTimestamp: now,
-            serverTimestamp: Date.now(),
         },
         timestamp: Date.now(),
     };
@@ -641,6 +746,7 @@ module.exports = {
     adsbLolToOpenSkyState,
     adsbLolToFlightObject,
     dedupeAndLimitFlights,
+    parseAdsbTraceToTrack,
     buildAdsbLolResponse,
     generateFallbackFlights,
 };

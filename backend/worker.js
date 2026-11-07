@@ -73,17 +73,8 @@ export default {
 
         if (url.pathname === '/') {
             return jsonResponse({
-                message: 'Global Real-Time Flight Tracker API',
+                service: 'Global Real-Time Flight Tracker API',
                 status: 'ok',
-                authConfigured: !!(env?.OPENSKY_CLIENT_ID && env?.OPENSKY_CLIENT_SECRET),
-                openSkyCircuitOpen: flightService.isOpenSkyCircuitOpen(),
-                endpoints: {
-                    '/api/flights': 'GET - Real-time flights across any viewport zoom',
-                    '/api/search': 'GET - Global live flight search (?q=...)',
-                    '/api/flight-info': 'GET - Flight route & aircraft details (?icao24=...)',
-                    '/api/flight-track': 'GET - Flight trajectory waypoints (?icao24=...)',
-                    '/api/diagnostics': 'GET - Upstream connectivity status',
-                },
             });
         }
 
@@ -139,8 +130,8 @@ export default {
                 return jsonResponse({ error: 'icao24 parameter required' }, 400);
             }
             result = await flightService.getFlightTrack(icao24);
-            if (result.status === 200) {
-                cacheControl = 'public, max-age=120, s-maxage=300';
+            if (result.status === 200 && Array.isArray(result.body?.path) && result.body.path.length > 1) {
+                cacheControl = 'public, max-age=30, s-maxage=45';
             }
         } else {
             return jsonResponse({ message: 'Not Found' }, 404);

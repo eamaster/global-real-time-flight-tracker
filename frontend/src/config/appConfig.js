@@ -32,7 +32,8 @@ export const OVERVIEW_BBOX_THRESHOLD_DEG = 80;
 
 // Polling, timeout & retry constants (single source of truth across UI & API client)
 export const FETCH_INTERVAL_MS = 15_000;
-export const BOUNDS_DEBOUNCE_MS = 500;
+export const BOUNDS_DEBOUNCE_MS = 650;
+export const SAME_BBOX_FRESH_MS = 8_000;
 export const FLIGHTS_REQUEST_TIMEOUT_MS = 18_000;
 export const SEARCH_REQUEST_TIMEOUT_MS = 10_000;
 export const DETAIL_REQUEST_TIMEOUT_MS = 8_000;
@@ -42,5 +43,6 @@ export const TRANSIENT_TOAST_DURATION_MS = 4_500;
 
 // Dead-reckoning & smooth blending constants
 export const ANIMATION_FRAME_INTERVAL_MS = 50; // 20 Hz GeoJSON updates — smooth motion, low Worker load
+export const TRAIL_HEAD_SYNC_MS = 250;         // 4 Hz live trail-tip sync to moving aircraft nose
 export const MAX_EXTRAPOLATION_SECONDS = 32;   // Stop extrapolating if data goes stale offline
 export const CORRECTION_BLEND_MS = 2_800;      // Smoothly blend poll corrections over 2.8s

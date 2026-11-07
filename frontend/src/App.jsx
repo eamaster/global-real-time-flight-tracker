@@ -14,6 +14,7 @@ import {
     MAPBOX_TOKEN,
     OVERVIEW_BBOX_THRESHOLD_DEG,
     FETCH_INTERVAL_MS,
+    SAME_BBOX_FRESH_MS,
     FLIGHTS_REQUEST_TIMEOUT_MS,
     SEARCH_REQUEST_TIMEOUT_MS,
     MAX_FETCH_RETRIES,
@@ -59,6 +60,8 @@ const App = () => {
     const retryTimerRef = useRef(null);
     const toastTimerRef = useRef(null);
     const lastBoundsRef = useRef(null);
+    const inFlightBboxKeyRef = useRef(null);
+    const lastFetchedBboxKeyRef = useRef(null);
     const lastFetchEpochRef = useRef(0);
     const retryCountRef = useRef(0);
     const mapActionsRef = useRef(null);
@@ -90,14 +93,32 @@ const App = () => {
     const handleApiFailover = useCallback((cloudUrl) => {
         setActiveApiUrl(cloudUrl);
         activeApiUrlRef.current = cloudUrl;
-        showTransientToast('info', 'Local server offline — connected to live Cloudflare API.');
-    }, [showTransientToast]);
+    }, []);
 
-    const fetchFlights = useCallback(async () => {
+    const fetchFlights = useCallback(async ({ force = false } = {}) => {
         if (!MAPBOX_TOKEN) return;
         const rawBounds = lastBoundsRef.current;
         if (!rawBounds) return;
         if (document.visibilityState === 'hidden') return;
+
+        const qBounds = quantizeBounds(rawBounds);
+        const qKey = `${qBounds.lat_min}:${qBounds.lon_min}:${qBounds.lat_max}:${qBounds.lon_max}`;
+
+        if (!force) {
+            // Avoid aborting an identical quantized viewport request already in flight
+            if (inFlightBboxKeyRef.current === qKey) {
+                return;
+            }
+            // Reuse fresh viewport snapshot when minor zoom/pan stays within the same 0.5° grid cell
+            const elapsedMs = Date.now() - lastFetchEpochRef.current;
+            if (lastFetchedBboxKeyRef.current === qKey && elapsedMs < SAME_BBOX_FRESH_MS) {
+                clearScheduledTimers();
+                pollTimerRef.current = setTimeout(() => {
+                    fetchFlights({ force: true });
+                }, Math.max(1_000, FETCH_INTERVAL_MS - elapsedMs));
+                return;
+            }
+        }
 
         clearScheduledTimers();
 
@@ -106,11 +127,11 @@ const App = () => {
         }
         const controller = new AbortController();
         abortControllerRef.current = controller;
+        inFlightBboxKeyRef.current = qKey;
 
         setIsRefreshing(true);
         setStatus((prev) => (prev === STATUS.IDLE ? STATUS.LOADING : prev));
 
-        const qBounds = quantizeBounds(rawBounds);
         const path = `/api/flights?lat_min=${qBounds.lat_min}&lon_min=${qBounds.lon_min}&lat_max=${qBounds.lat_max}&lon_max=${qBounds.lon_max}`;
 
         let retryScheduled = false;
@@ -140,6 +161,7 @@ const App = () => {
             setCoverageMode(mode);
             setSourceTimestampSec(data?._meta?.sourceTimestamp ?? Math.floor(Date.now() / 1000));
             setLastFetch(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+            lastFetchedBboxKeyRef.current = qKey;
             lastFetchEpochRef.current = Date.now();
             retryCountRef.current = 0;
 
@@ -167,17 +189,15 @@ const App = () => {
                 retryCountRef.current = attemptNumber;
                 retryScheduled = true;
                 retryTimerRef.current = setTimeout(() => {
-                    fetchFlights();
+                    fetchFlights({ force: true });
                 }, backoffMs);
 
                 // Keep existing dead-reckoning traffic smooth during transient background retries
                 if (flightsRef.current.length > 0) {
-                    console.warn(`[Flights Fetch] Transient ${timedOut ? 'timeout' : 'network error'} — auto-retry ${attemptNumber}/${MAX_FETCH_RETRIES} in ${backoffMs}ms.`);
                     return;
                 }
             }
 
-            console.error('[Flights Fetch] Error:', err);
             let msg = 'Unable to load live flight data.';
             if (err.httpStatus === 413) {
                 msg = 'Viewport area is very wide — zoom in slightly to load dense local flights.';
@@ -187,8 +207,6 @@ const App = () => {
                 msg = retryScheduled
                     ? 'Flight feed timed out. Retrying automatically...'
                     : 'Flight feed temporarily slow. Click Retry or wait for next scan.';
-            } else if (err?.message) {
-                msg = err.message;
             }
 
             if (flightsRef.current.length === 0) {
@@ -196,10 +214,13 @@ const App = () => {
             }
             setBanner({ type: 'error', text: msg, canRetry: true });
         } finally {
-            setIsRefreshing(false);
+            if (abortControllerRef.current === controller) {
+                inFlightBboxKeyRef.current = null;
+                setIsRefreshing(false);
+            }
             if (!controller.signal.aborted && !retryScheduled && document.visibilityState !== 'hidden') {
                 pollTimerRef.current = setTimeout(() => {
-                    fetchFlights();
+                    fetchFlights({ force: true });
                 }, FETCH_INTERVAL_MS);
             }
         }
@@ -211,13 +232,14 @@ const App = () => {
             if (document.visibilityState === 'hidden') {
                 clearScheduledTimers();
                 abortControllerRef.current?.abort();
+                inFlightBboxKeyRef.current = null;
             } else if (lastBoundsRef.current) {
                 const ageMs = Date.now() - lastFetchEpochRef.current;
                 if (ageMs >= FETCH_INTERVAL_MS - 2000) {
-                    fetchFlights();
+                    fetchFlights({ force: true });
                 } else {
                     clearScheduledTimers();
-                    pollTimerRef.current = setTimeout(fetchFlights, FETCH_INTERVAL_MS - ageMs);
+                    pollTimerRef.current = setTimeout(() => fetchFlights({ force: true }), FETCH_INTERVAL_MS - ageMs);
                 }
             }
         };
@@ -338,7 +360,7 @@ const App = () => {
     const handleManualRefresh = useCallback(() => {
         retryCountRef.current = 0;
         setBanner(null);
-        fetchFlights();
+        fetchFlights({ force: true });
     }, [fetchFlights]);
 
     const isInitialLoading = status === STATUS.LOADING && flights.length === 0;
@@ -388,7 +410,7 @@ const App = () => {
                 )}
 
                 {/* Non-blocking status dock in top-left of map — never covers popups */}
-                <div className="map-status-dock" aria-live="polite">
+                <div className="map-status-dock">
                     {isInitialLoading && (
                         <div className="status-pill status-pill-info">
                             <RefreshIcon size={14} spinning />
@@ -411,7 +433,7 @@ const App = () => {
                     )}
 
                     {banner && (
-                        <div className={`status-pill status-pill-${banner.type}`} role="alert">
+                        <div className={`status-pill status-pill-${banner.type}`}>
                             {banner.type === 'info' ? (
                                 <InfoCircleIcon size={15} />
                             ) : (

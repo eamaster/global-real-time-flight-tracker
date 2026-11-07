@@ -102,8 +102,7 @@ const TopNav = ({
         onSelectFlight(flight);
     };
 
-    const handleFormSubmit = (e) => {
-        e.preventDefault();
+    const submitSearchQuery = () => {
         const trimmed = query.trim();
         if (!trimmed) {
             onClearSelection();
@@ -121,6 +120,11 @@ const TopNav = ({
     };
 
     const handleInputKeyDown = (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            submitSearchQuery();
+            return;
+        }
         if (e.key === 'Escape') {
             setIsDropdownOpen(false);
             setActiveIndex(-1);
@@ -171,22 +175,20 @@ const TopNav = ({
                     </span>
                 </button>
 
-                {/* Search Bar with Instant Suggestions + Global Lookup */}
-                <div className="search-container" ref={searchWrapRef}>
-                    <form
+                {/* Search Bar (form-free DOM so browser autofill/password extensions never inject broken messaging) */}
+                <div className="search-container" ref={searchWrapRef} translate="no">
+                    <div
                         role="search"
                         className="search-bar"
-                        autoComplete="off"
-                        data-form-type="other"
-                        onSubmit={handleFormSubmit}
                     >
                         <span className="search-leading-icon">
                             <SearchIcon size={16} />
                         </span>
                         <input
                             ref={inputRef}
-                            type="search"
-                            name="flight-radar-lookup"
+                            type="text"
+                            inputMode="search"
+                            enterKeyHint="search"
                             value={query}
                             onChange={(e) => {
                                 setQuery(e.target.value);
@@ -209,6 +211,8 @@ const TopNav = ({
                             data-lpignore="true"
                             data-1p-ignore="true"
                             data-bwignore="true"
+                            data-gramm="false"
+                            data-enable-grammarly="false"
                             data-form-type="other"
                         />
                         {!query && (
@@ -228,8 +232,9 @@ const TopNav = ({
                             </button>
                         )}
                         <button
-                            type="submit"
+                            type="button"
                             className="search-submit-btn"
+                            onClick={submitSearchQuery}
                             disabled={isSearchingGlobal}
                             aria-label="Find flight"
                             title="Search globally"
@@ -243,7 +248,7 @@ const TopNav = ({
                                 </>
                             )}
                         </button>
-                    </form>
+                    </div>
 
                     {isDropdownOpen && query.trim().length > 0 && (
                         <div className="search-dropdown" role="listbox">

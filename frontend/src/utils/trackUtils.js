@@ -234,7 +234,7 @@ export function getRecordedTrail(historyMap, icao24) {
     return historyMap.get(icao) ?? [];
 }
 
-/** Merge trail coordinate arrays, dropping duplicate consecutive points and antimeridian jumps. */
+/** Merge trail coordinate arrays, dropping duplicate consecutive points. */
 export function mergeTrailCoordinates(...trails) {
     const merged = [];
     for (const trail of trails) {
@@ -254,6 +254,76 @@ export function mergeTrailCoordinates(...trails) {
         }
     }
     return merged;
+}
+
+/**
+ * If a newly clicked airborne flight currently has only 1 coordinate while historical
+ * trajectory is loading (or unavailable), seed a short 20-second kinematic wake tail
+ * behind its true course so the live trail is immediately visible and connected.
+ */
+export function ensureImmediateWakeTrail(coordinates, flight) {
+    if (hasDrawableTrail(coordinates)) return coordinates;
+    if (!flight || !Number.isFinite(flight.latitude) || !Number.isFinite(flight.longitude)) {
+        return coordinates || [];
+    }
+
+    const head = Array.isArray(coordinates) && coordinates.length === 1
+        ? coordinates[0]
+        : [flight.longitude, flight.latitude];
+
+    const speedMps = Number.isFinite(flight.velocity) && flight.velocity >= 15
+        ? flight.velocity
+        : (Number.isFinite(flight.speed_kts) && flight.speed_kts >= 30 ? flight.speed_kts * 0.514444 : 0);
+    const trackDeg = resolveFlightTrack(flight);
+
+    if (speedMps <= 0 || trackDeg === null) {
+        return [head];
+    }
+
+    const reciprocalTrack = normalizeAngle(trackDeg + 180) ?? 180;
+    const tailPos = extrapolatePosition(head[1], head[0], speedMps, reciprocalTrack, 20, 0);
+    return mergeTrailCoordinates([[tailPos.longitude, tailPos.latitude]], [head]);
+}
+
+/**
+ * Build an antimeridian-safe GeoJSON FeatureCollection for a flight trail.
+ * Splits segments that cross ±180° longitude so trans-Pacific trails never draw
+ * horizontal lines across the map.
+ */
+export function buildTrailGeoJson(coordinates) {
+    if (!hasDrawableTrail(coordinates)) {
+        return { type: 'FeatureCollection', features: [] };
+    }
+
+    const segments = [];
+    let currentSegment = [coordinates[0]];
+
+    for (let i = 1; i < coordinates.length; i++) {
+        const prev = coordinates[i - 1];
+        const curr = coordinates[i];
+        if (Math.abs(curr[0] - prev[0]) > 180) {
+            if (currentSegment.length > 1) segments.push(currentSegment);
+            currentSegment = [curr];
+        } else {
+            currentSegment.push(curr);
+        }
+    }
+    if (currentSegment.length > 1) {
+        segments.push(currentSegment);
+    }
+
+    if (segments.length === 0) {
+        return { type: 'FeatureCollection', features: [] };
+    }
+
+    const geometry = segments.length === 1
+        ? { type: 'LineString', coordinates: segments[0] }
+        : { type: 'MultiLineString', coordinates: segments };
+
+    return {
+        type: 'FeatureCollection',
+        features: [{ type: 'Feature', properties: {}, geometry }],
+    };
 }
 
 export function getTrailStatusMessage({ liveWaypointCount = 0, apiWaypointCount = 0 } = {}) {

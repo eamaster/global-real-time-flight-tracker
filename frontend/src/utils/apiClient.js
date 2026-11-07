@@ -1,12 +1,11 @@
 /**
- * Shared HTTP JSON client for all frontend API calls (/api/flights, /api/search,
- * /api/flight-info, /api/flight-track).
+ * Shared HTTP JSON client for all frontend API calls.
  *
- * Design invariants:
+ * Security & reliability invariants:
  * 1. Isolates per-attempt request timeouts from the caller's lifecycle/supersede AbortSignal,
- *    so a timeout on attempt #1 never poisons failover or kills recurring poll loops.
+ *    so a timeout on attempt #1 never poisons failover or halts recurring poll loops.
  * 2. Keeps the timeout timer active across BOTH HTTP header receipt and JSON body parsing.
- * 3. Centralizes local-dev-to-Cloudflare-Worker failover logic in one place.
+ * 3. Sanitizes HTTP errors so raw server payloads or internal endpoint URLs are never exposed.
  */
 
 export const isTimeoutError = (err) =>
@@ -64,13 +63,7 @@ export async function fetchJson(
         });
 
         if (!res.ok) {
-            let errPayload = null;
-            try {
-                errPayload = await res.json();
-            } catch (_) {
-                // Ignore non-JSON error body
-            }
-            const httpErr = new Error(errPayload?.message || `HTTP ${res.status}`);
+            const httpErr = new Error(`Request failed (${res.status})`);
             httpErr.httpStatus = res.status;
             throw httpErr;
         }
@@ -98,7 +91,7 @@ export async function fetchJson(
 
 /**
  * Request an API path from `baseUrl`, seamlessly failing over to `fallbackBaseUrl`
- * when running in local dev (`baseUrl === ''`) if the local backend is offline or 5xx.
+ * when running in local dev (`baseUrl === ''`) if the local server is offline or 5xx.
  */
 export async function fetchApiWithFailover(
     path,
@@ -118,10 +111,10 @@ export async function fetchApiWithFailover(
             throw primaryErr;
         }
 
-        const canFailoverToCloud = !baseUrl && Boolean(fallbackBaseUrl);
-        const isRecoverableUpstreamFailure = !primaryErr.httpStatus || primaryErr.httpStatus >= 500;
+        const canFailover = !baseUrl && Boolean(fallbackBaseUrl);
+        const isRecoverableFailure = !primaryErr.httpStatus || primaryErr.httpStatus >= 500;
 
-        if (canFailoverToCloud && isRecoverableUpstreamFailure) {
+        if (canFailover && isRecoverableFailure) {
             const data = await fetchJson(`${fallbackBaseUrl}${path}`, {
                 timeoutMs,
                 signal,
