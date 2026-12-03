@@ -1,4 +1,4 @@
-const { CACHE_POLICY } = require('./config');
+const { CACHE_POLICY, PARTIAL_FLIGHTS_CACHE_POLICY } = require('./config');
 
 const CORS_HEADERS = {
     'Access-Control-Allow-Origin': '*',
@@ -16,7 +16,7 @@ function jsonResponse(body, status = 200, cacheControl = 'no-store') {
 function shouldCache(path, body) {
     switch (path) {
         case '/api/flights':
-            return !body.isSimulated && !body._stale && !body.upstreamFailures.length;
+            return !body.isSimulated && !body._stale && Array.isArray(body.flights) && body.flights.length > 0;
         case '/api/flight-info':
             return body !== null;
         case '/api/flight-track':
@@ -52,7 +52,7 @@ async function handleApiRequest(request, service, { cache, ctx, analyze } = {}) 
     let result;
     switch (route) {
         case '/api/flights':
-            result = await service.getFlights(Object.fromEntries(query));
+            result = await service.getFlights(Object.fromEntries(query), { ctx });
             break;
         case '/api/search':
             result = await service.searchFlights(query.get('q') || query.get('query') || '');
@@ -66,7 +66,12 @@ async function handleApiRequest(request, service, { cache, ctx, analyze } = {}) 
         default:
             return jsonResponse({ message: 'Not Found' }, 404);
     }
-    const policy = result.status === 200 && shouldCache(route, result.body) ? CACHE_POLICY[route] : undefined;
+    const cacheable = result.status === 200 && shouldCache(route, result.body);
+    const policy = cacheable
+        ? (route === '/api/flights' && result.body.upstreamFailures?.length
+            ? PARTIAL_FLIGHTS_CACHE_POLICY
+            : CACHE_POLICY[route])
+        : undefined;
     const response = jsonResponse(result.body, result.status, policy);
     if (key && policy) ctx?.waitUntil(cache.put(key, response.clone()).catch(() => {}));
     return response;

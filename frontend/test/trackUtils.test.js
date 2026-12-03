@@ -181,6 +181,8 @@ test('flight snapshots validate telemetry and preserve live and simulated feed s
     assert.equal(resolveFlightTrack(live.flights[0]), 275);
     assert.deepEqual(trackPathToCoordinates([[10, aircraft.latitude, aircraft.longitude]]), [[9, 51]]);
     assert.equal(live.warning, null);
+    assert.equal(readFlightSnapshot({ ...data, source: 'adsb.fi' }, bounds).isSimulated, false);
+    assert.equal(readFlightSnapshot({ ...data, source: 'adsb.fi' }, bounds).warning, null);
     assert.match(readFlightSnapshot({ ...data, _stale: true }, bounds).warning, /recently received/);
     assert.match(readFlightSnapshot({ ...data, isSimulated: true }, bounds).warning, /simulated/);
     assert.equal(readFlightSnapshot({ flights: [], _fallback: true }, bounds).isSimulated, true);

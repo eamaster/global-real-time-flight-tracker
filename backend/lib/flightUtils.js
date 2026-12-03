@@ -328,7 +328,30 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
         };
     }
 
-    // Larger viewports sample two bounded regions.
+    // 3. Regional viewports (>250nm, <=80° span): align to curated macro hubs inside bbox when present
+    // so regional pans and global overview share the exact same Edge Cache tile keys.
+    const regionalHubs = GLOBAL_MACRO_SECTORS
+        .filter((s) => s.lat >= minLat && s.lat <= maxLat && s.lon >= minLon && s.lon <= maxLon)
+        .map((sector) => ({
+            sector,
+            distNm: greatCircleDistanceNm(centerLat, centerLon, sector.lat, sector.lon),
+        }))
+        .sort((a, b) => a.distNm - b.distNm)
+        .slice(0, MAX_ADSB_TILES);
+
+    if (regionalHubs.length > 0) {
+        return {
+            mode: 'regional',
+            tiles: regionalHubs.map(({ sector }) => ({
+                key: `macro:${sector.id}`,
+                lat: sector.lat,
+                lon: sector.lon,
+                radiusNm: sector.radiusNm,
+            })),
+        };
+    }
+
+    // Fallback for regions without curated hubs: sample two 4°-quantized bounded circles.
     const splitHorizontally = width >= height;
     const halves = splitHorizontally
         ? [
@@ -344,8 +367,8 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
     return {
         mode: 'regional',
         tiles: halves.slice(0, 2).map((pt) => {
-            const qLat = Math.max(-85, Math.min(85, Math.round(pt.lat / 2) * 2));
-            const qLon = Math.max(-180, Math.min(180, Math.round(pt.lon / 2) * 2));
+            const qLat = Math.max(-84, Math.min(84, Math.round(pt.lat / 4) * 4));
+            const qLon = Math.max(-180, Math.min(180, Math.round(pt.lon / 4) * 4));
             return {
                 key: `reg:${qLat}:${qLon}:${continentalRadius}`,
                 lat: qLat,

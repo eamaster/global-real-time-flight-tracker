@@ -9,8 +9,12 @@ export default {
     fetch(request, env, ctx) {
         let configured = services.get(env);
         if (!configured) {
+            const cache = globalThis.caches?.default ?? null;
             configured = {
-                service: flightServiceModule.createFlightService(configModule.readConfig(env, { worker: true })),
+                service: flightServiceModule.createFlightService({
+                    ...configModule.readConfig(env, { worker: true }),
+                    edgeCache: cache,
+                }),
                 analyze: analysisModule.createFlightAnalysis(env),
             };
             services.set(env, configured);

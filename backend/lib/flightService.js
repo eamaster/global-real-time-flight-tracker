@@ -17,11 +17,47 @@ const openskyApi = require('./openskyApi');
 
 const {
     readConfig, TOKEN_DEFAULT_LIFETIME_SECONDS, MIN_REQUEST_TIMEOUT_MS, DIAGNOSTICS_TILE,
-    OVERVIEW_FALLBACK_SPAN_DEG, USER_AGENT, SEARCH_CACHE_TTL_MS, INFO_CACHE_HIT_TTL_MS,
-    INFO_CACHE_MISS_TTL_MS, TRACK_CACHE_HIT_TTL_MS, TRACK_CACHE_EMPTY_TTL_MS,
-    CIRCUIT_BREAKER_COOLDOWN_MS, ADSB_RATE_LIMIT_COOLDOWN_MS, DEFAULT_ADSB_TIMEOUT_MS,
+    DIAGNOSTICS_CACHE_TTL_MS, OVERVIEW_FALLBACK_SPAN_DEG, USER_AGENT, SEARCH_CACHE_TTL_MS,
+    INFO_CACHE_HIT_TTL_MS, INFO_CACHE_MISS_TTL_MS, TRACK_CACHE_HIT_TTL_MS, TRACK_CACHE_EMPTY_TTL_MS,
+    CIRCUIT_BREAKER_COOLDOWN_MS, ADSB_RATE_LIMIT_COOLDOWN_MS, ADSB_MAX_RETRY_AFTER_MS,
+    ADSB_BLOCKED_COOLDOWN_MS, DEFAULT_ADSB_TIMEOUT_MS, ADSB_PRIMARY_ATTEMPT_RATIO,
+    MAX_TILED_FETCH_BUDGET_MS, SUFFICIENT_REGIONAL_AIRCRAFT, EDGE_TILE_STALE_TTL_S,
     DEFAULT_DIAGNOSTICS_TIMEOUT_MS, MIN_REMAINING_BUDGET_MS,
 } = require('./config');
+
+function normalizeEpochSec(raw) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+        return Math.floor(Date.now() / 1000);
+    }
+    return Math.floor(raw > 1e12 ? raw / 1000 : raw);
+}
+
+function buildAdsbProviders(config) {
+    const formatCoords = ({ lat, lon, radiusNm }) => `${lat.toFixed(4)}/lon/${lon.toFixed(4)}/dist/${radiusNm}`;
+    const providers = [
+        {
+            id: 'adsb.lol',
+            base: config.adsbBase,
+            buildUrl: (tile) => `${config.adsbBase}/v2/lat/${formatCoords(tile)}`,
+            extractAircraft: (payload) => (Array.isArray(payload?.ac) ? payload.ac : null),
+        },
+    ];
+    if (config.adsbFiBase) {
+        providers.push({
+            id: 'adsb.fi',
+            base: config.adsbFiBase,
+            buildUrl: (tile) => `${config.adsbFiBase}/api/v3/lat/${formatCoords(tile)}`,
+            extractAircraft: (payload) => (Array.isArray(payload?.ac)
+                ? payload.ac
+                : (Array.isArray(payload?.aircraft) ? payload.aircraft : null)),
+        });
+    }
+    return providers;
+}
+
+function tileEdgeCacheRequest(tileKey) {
+    return new Request(`https://flight-tile-cache.internal/v1/${encodeURIComponent(tileKey)}`);
+}
 
 function upstreamIssue(source, phase, error) {
     return {
@@ -44,10 +80,6 @@ function flightPayload(data, source, issues = [], stale = false) {
         upstreamFailures: issues,
         _stale: stale,
     };
-}
-
-function adsbTileUrl(base, { lat, lon, radiusNm }) {
-    return `${base}/v2/lat/${lat.toFixed(4)}/lon/${lon.toFixed(4)}/dist/${radiusNm}`;
 }
 
 class BoundedTtlCache {
@@ -149,14 +181,16 @@ function buildTargetedAdsbSearchPaths(safeToken, normalizedHex) {
 function createFlightService(options = {}) {
     const config = { ...readConfig(), ...options };
     const fetchImpl = options.fetchImpl || ((...args) => globalThis.fetch(...args));
+    const edgeCache = options.edgeCache ?? null;
     const { getCredentials, openSkyTimeoutMs, adsbTimeoutMs, detailTimeoutMs } = config;
     const preferAdsbPrimary = options.preferAdsbPrimary ?? options.preferParallelRace ?? config.preferAdsbPrimary;
+    const adsbProviders = buildAdsbProviders(config);
 
     let accessToken = null;
     let tokenExpiry = 0;
     let openSkyCircuitOpenUntil = 0;
     let openSkyCircuitError;
-    let adsbCooldownUntil = 0;
+    const adsbCooldownByProvider = new Map();
 
     const tileCache = new BoundedTtlCache(300, config.staleGraceTtlMs);
     const bboxCache = new BoundedTtlCache(150, config.staleGraceTtlMs);
@@ -176,7 +210,12 @@ function createFlightService(options = {}) {
     };
 
     const isOpenSkyCircuitOpen = () => Date.now() < openSkyCircuitOpenUntil;
-    const isAdsbCoolingDown = () => Date.now() < adsbCooldownUntil;
+    const isProviderCoolingDown = (providerId) => Date.now() < (adsbCooldownByProvider.get(providerId) ?? 0);
+    const isAdsbCoolingDown = (providerId) => (
+        providerId
+            ? isProviderCoolingDown(providerId)
+            : adsbProviders.every((p) => isProviderCoolingDown(p.id))
+    );
     const tripOpenSkyCircuit = (error) => {
         openSkyCircuitOpenUntil = Date.now() + (error.retryAfterMs ?? CIRCUIT_BREAKER_COOLDOWN_MS);
         openSkyCircuitError = Object.assign(new Error('OpenSky circuit open'), {
@@ -184,8 +223,12 @@ function createFlightService(options = {}) {
         });
     };
 
-    const noteAdsbRateLimit = (error) => {
-        adsbCooldownUntil = Date.now() + (error?.retryAfterMs ?? ADSB_RATE_LIMIT_COOLDOWN_MS);
+    const noteAdsbRateLimit = (error, providerId = 'adsb.lol') => {
+        const baseDelay = error?.status === 403 ? ADSB_BLOCKED_COOLDOWN_MS : ADSB_RATE_LIMIT_COOLDOWN_MS;
+        const retryDelay = Number.isFinite(error?.retryAfterMs)
+            ? Math.min(ADSB_MAX_RETRY_AFTER_MS, error.retryAfterMs)
+            : baseDelay;
+        adsbCooldownByProvider.set(providerId, Date.now() + retryDelay);
     };
 
     /**
@@ -342,50 +385,157 @@ function createFlightService(options = {}) {
     };
 
     /**
-     * Fetch one quantized adsb.lol tile with caching, singleflight coalescing,
-     * 429 cooldown awareness, and stale-if-error fallback.
+     * Fetch one quantized ADS-B tile in provider priority order (adsb.lol -> adsb.fi v3)
+     * with RAM cache, POP-wide edge Cache API fresh+stale fallback, and per-provider cooldowns.
      */
-    const fetchAdsbTile = async (tile) => {
+    const fetchAdsbTile = async (tile, ctx = null, budgetMs = adsbTimeoutMs) => {
         const cached = tileCache.get(tile.key);
-        if (cached) return cached;
+        if (cached) return { ...cached, issues: [] };
 
         return coalesce(`tile:${tile.key}`, async () => {
-            try {
-                if (isAdsbCoolingDown()) {
-                    throw Object.assign(new Error('ADS-B cooldown'), { status: 429, code: 'rate_limit_cooldown' });
+            const tileIssues = [];
+            let edgeStale = null;
+
+            if (edgeCache) {
+                try {
+                    const edgeHit = await edgeCache.match(tileEdgeCacheRequest(tile.key));
+                    if (edgeHit) {
+                        const snapshot = await edgeHit.json();
+                        if (Array.isArray(snapshot?.aircraft)) {
+                            const ageMs = Number.isFinite(snapshot.cachedAt)
+                                ? Math.max(0, Date.now() - snapshot.cachedAt)
+                                : Infinity;
+                            if (ageMs <= config.tileCacheTtlMs) {
+                                tileCache.set(tile.key, snapshot, config.tileCacheTtlMs);
+                                return { ...snapshot, issues: tileIssues };
+                            }
+                            edgeStale = snapshot;
+                        }
+                    }
+                } catch (_) {
+                    // Non-fatal edge cache read miss
                 }
-                const payload = await fetchJsonWithTimeout(adsbTileUrl(config.adsbBase, tile), {}, adsbTimeoutMs);
-                if (!Array.isArray(payload?.ac)) {
-                    throw Object.assign(new Error('Invalid ADS-B payload'), { code: 'invalid_payload' });
-                }
-                const snapshot = {
-                    aircraft: payload.ac,
-                    timestamp: Number.isFinite(payload.now) ? Math.floor(payload.now / 1000) : Math.floor(Date.now() / 1000),
-                };
-                tileCache.set(tile.key, snapshot, config.tileCacheTtlMs);
-                return snapshot;
-            } catch (error) {
-                if (error?.status === 429 && !error.code) noteAdsbRateLimit(error);
-                const stale = tileCache.getStale(tile.key);
-                if (stale) return { ...stale, stale: true, error };
-                throw error;
             }
+
+            const orderedProviders = [
+                ...adsbProviders.filter((p) => !isProviderCoolingDown(p.id)),
+                ...adsbProviders.filter((p) => isProviderCoolingDown(p.id)),
+            ];
+
+            const effectiveBudget = Math.max(MIN_REQUEST_TIMEOUT_MS, Math.min(adsbTimeoutMs, budgetMs));
+            const deadlineAt = Date.now() + effectiveBudget;
+
+            for (let i = 0; i < orderedProviders.length; i++) {
+                const provider = orderedProviders[i];
+                if (isProviderCoolingDown(provider.id)) {
+                    tileIssues.push(upstreamIssue(
+                        provider.id,
+                        'states',
+                        Object.assign(new Error('ADS-B cooldown'), { status: 429, code: 'rate_limit_cooldown' })
+                    ));
+                    continue;
+                }
+
+                const remainingMs = deadlineAt - Date.now();
+                if (remainingMs < MIN_REQUEST_TIMEOUT_MS) break;
+
+                const hasBackup = orderedProviders.slice(i + 1).some((p) => !isProviderCoolingDown(p.id));
+                const attemptTimeout = hasBackup
+                    ? Math.min(remainingMs, Math.max(MIN_REQUEST_TIMEOUT_MS, Math.floor(effectiveBudget * ADSB_PRIMARY_ATTEMPT_RATIO)))
+                    : remainingMs;
+
+                const fetchProviderOnce = async (timeout) => {
+                    const payload = await fetchJsonWithTimeout(provider.buildUrl(tile), {}, timeout);
+                    const aircraft = provider.extractAircraft(payload);
+                    if (!aircraft) {
+                        throw Object.assign(new Error('Invalid ADS-B payload'), { code: 'invalid_payload' });
+                    }
+                    return {
+                        aircraft,
+                        timestamp: normalizeEpochSec(payload?.now),
+                        source: provider.id,
+                        cachedAt: Date.now(),
+                    };
+                };
+
+                try {
+                    let snapshot;
+                    try {
+                        snapshot = await fetchProviderOnce(attemptTimeout);
+                    } catch (firstErr) {
+                        // One fast retry on shared-egress 429 (without explicit Retry-After) before tripping cooldown
+                        const retryRemaining = deadlineAt - Date.now() - 200;
+                        if (firstErr?.status === 429 && !firstErr.code && !firstErr.retryAfterMs && retryRemaining >= 2_000) {
+                            await new Promise((r) => setTimeout(r, 200));
+                            snapshot = await fetchProviderOnce(Math.min(attemptTimeout, retryRemaining));
+                        } else {
+                            throw firstErr;
+                        }
+                    }
+                    tileCache.set(tile.key, snapshot, config.tileCacheTtlMs);
+
+                    if (edgeCache) {
+                        const writePromise = edgeCache.put(
+                            tileEdgeCacheRequest(tile.key),
+                            Response.json(snapshot, { headers: { 'Cache-Control': `public, max-age=${EDGE_TILE_STALE_TTL_S}` } })
+                        ).catch(() => {});
+                        ctx?.waitUntil?.(writePromise);
+                    }
+
+                    return { ...snapshot, issues: tileIssues };
+                } catch (error) {
+                    if ((error?.status === 429 || error?.status === 403) && !error.code) {
+                        noteAdsbRateLimit(error, provider.id);
+                    }
+                    tileIssues.push(upstreamIssue(provider.id, 'states', error));
+                }
+            }
+
+            const stale = tileCache.getStale(tile.key) || edgeStale;
+            if (stale) {
+                return { ...stale, stale: true, issues: tileIssues };
+            }
+            throw Object.assign(new Error('All ADS-B providers failed for tile'), { tileIssues });
         });
     };
 
-    const fetchFlightsFromAdsbTiled = async (bbox, issues) => {
+    const fetchFlightsFromAdsbTiled = async (bbox, issues, ctx = null) => {
         const { minLat, maxLat, minLon, maxLon } = bbox;
         const plan = flightUtils.computeAdsbQueryTiles(minLat, maxLat, minLon, maxLon);
-        const settled = await Promise.allSettled(plan.tiles.map(fetchAdsbTile));
+        const totalBudget = Math.max(adsbTimeoutMs, MAX_TILED_FETCH_BUDGET_MS);
+        const tiledDeadlineAt = Date.now() + totalBudget;
         const tiles = [];
-        for (const result of settled) {
-            if (result.status === 'fulfilled') {
-                tiles.push(result.value);
-                if (result.value.error) issues.push(upstreamIssue('adsb.lol', 'states', result.value.error));
-            } else {
-                issues.push(upstreamIssue('adsb.lol', 'states', result.reason));
+
+        // Fetch tiles sequentially so warm edge hits resolve immediately without bursting upstream providers
+        for (const tile of plan.tiles) {
+            const remainingMs = tiledDeadlineAt - Date.now();
+            const freshAircraftCount = tiles.reduce(
+                (sum, t) => sum + (!t.stale && Array.isArray(t.aircraft) ? t.aircraft.length : 0),
+                0
+            );
+            // Once a dense regional tile already supplied abundant live traffic, avoid burning extra upstream quota unless warm
+            if (plan.mode === 'regional' && freshAircraftCount >= SUFFICIENT_REGIONAL_AIRCRAFT && !tileCache.get(tile.key)) {
+                break;
+            }
+            if (freshAircraftCount > 0 && remainingMs < 2_500) {
+                break;
+            }
+            if (remainingMs < MIN_REQUEST_TIMEOUT_MS) {
+                break;
+            }
+            try {
+                const value = await fetchAdsbTile(tile, ctx, remainingMs);
+                tiles.push(value);
+                if (Array.isArray(value.issues)) issues.push(...value.issues);
+            } catch (reason) {
+                if (Array.isArray(reason?.tileIssues)) {
+                    issues.push(...reason.tileIssues);
+                } else {
+                    issues.push(upstreamIssue('adsb.lol', 'states', reason));
+                }
             }
         }
+
         if (!tiles.length) return null;
 
         const data = flightUtils.buildAdsbLolResponse(
@@ -395,7 +545,8 @@ function createFlightService(options = {}) {
         data._meta.sourceTimestamp = Math.min(...tiles.map((tile) => tile.timestamp));
         data._meta.tilesQueried = plan.tiles.length;
         data._meta.tilesSucceeded = tiles.filter((tile) => !tile.stale).length;
-        return flightPayload(data, 'adsb.lol', issues, tiles.some((tile) => tile.stale));
+        const primarySource = tiles.find((tile) => !tile.stale)?.source || tiles[0]?.source || 'adsb.lol';
+        return flightPayload(data, primarySource, issues, tiles.some((tile) => tile.stale));
     };
 
     const fetchFlightsFromOpenSky = async (bbox, issues) => {
@@ -413,7 +564,11 @@ function createFlightService(options = {}) {
             : [minLat, minLon, maxLat, maxLon];
 
         const deadlineAt = Date.now() + openSkyTimeoutMs;
-        const headers = await getAuthHeaders(openSkyTimeoutMs - MIN_REMAINING_BUDGET_MS, issues);
+        const oauthBudget = Math.min(
+            config.openSkyOauthTimeoutMs,
+            Math.max(MIN_REQUEST_TIMEOUT_MS, Math.floor(openSkyTimeoutMs * 0.5))
+        );
+        const headers = await getAuthHeaders(oauthBudget, issues);
         if (deadlineAt <= Date.now()) {
             throw Object.assign(new Error('OpenSky budget exhausted'), { isTimeout: true });
         }
@@ -439,7 +594,7 @@ function createFlightService(options = {}) {
         }, 'opensky', issues);
     };
 
-    const getFlights = async (queryParams) => {
+    const getFlights = async (queryParams, { ctx = null } = {}) => {
         const parsed = flightUtils.parseAndNormalizeBbox(queryParams);
         if (parsed.error) return { status: parsed.status, body: { message: parsed.error } };
 
@@ -451,7 +606,7 @@ function createFlightService(options = {}) {
         return coalesce(`bbox:${qKey}`, async () => {
             const issues = [];
             let staleTiles;
-            const adsb = ['adsb.lol', fetchFlightsFromAdsbTiled];
+            const adsb = ['adsb.lol', (box, list) => fetchFlightsFromAdsbTiled(box, list, ctx)];
             const openSky = ['opensky', fetchFlightsFromOpenSky];
             const providers = bbox.isOverview || preferAdsbPrimary ? [adsb, openSky] : [openSky, adsb];
             for (const [source, load] of providers) {
@@ -498,12 +653,12 @@ function createFlightService(options = {}) {
                 ? Promise.resolve(null)
                 : openskyApi.fetchOpenSkyFlightInfo(icao, openSkyClient).catch(() => null);
 
-            const adsbHexPromise = isAdsbCoolingDown()
+            const adsbHexPromise = isAdsbCoolingDown('adsb.lol')
                 ? Promise.resolve(null)
                 : fetchJsonWithTimeout(`${config.adsbBase}/v2/hex/${icao}`, {}, detailTimeoutMs)
                     .then((d) => (Array.isArray(d?.ac) && d.ac.length > 0 ? d.ac[0] : null))
                     .catch((err) => {
-                        if (err?.status === 429) noteAdsbRateLimit(err);
+                        if (err?.status === 429) noteAdsbRateLimit(err, 'adsb.lol');
                         return null;
                     });
 
@@ -595,12 +750,12 @@ function createFlightService(options = {}) {
             const candidates = [];
 
             // 1. Targeted live adsb.lol lookup (at most 1–2 subrequests)
-            if (!isAdsbCoolingDown()) {
+            if (!isAdsbCoolingDown('adsb.lol')) {
                 const paths = buildTargetedAdsbSearchPaths(safeToken, normalizedHex);
                 const responses = await Promise.all(
                     paths.map((p) =>
                         fetchJsonWithTimeout(`${config.adsbBase}${p}`, {}, detailTimeoutMs).catch((err) => {
-                            if (err?.status === 429) noteAdsbRateLimit(err);
+                            if (err?.status === 429) noteAdsbRateLimit(err, 'adsb.lol');
                             return null;
                         })
                     )
@@ -679,28 +834,69 @@ function createFlightService(options = {}) {
 
     /**
      * Minimal service health check without exposing internal credentials or upstream URLs.
+     * Caches recent diagnostics and reuses fresh tile cache health to avoid burning upstream quota.
      */
+    let cachedDiagnostics = null;
+    let cachedDiagnosticsUntil = 0;
+
     const getDiagnostics = async () => {
+        if (cachedDiagnostics && Date.now() < cachedDiagnosticsUntil) {
+            return { ...cachedDiagnostics, timestamp: Date.now() };
+        }
+
+        const warmTiles = tileCache.values();
+        if (warmTiles.length > 0) {
+            const warmResult = {
+                status: 'ok',
+                source: warmTiles[0]?.source || adsbProviders[0]?.id || 'adsb.lol',
+                upstreamStatus: 200,
+                errorReason: null,
+                latencyMs: 0,
+                timestamp: Date.now(),
+            };
+            cachedDiagnostics = warmResult;
+            cachedDiagnosticsUntil = Date.now() + DIAGNOSTICS_CACHE_TTL_MS;
+            return warmResult;
+        }
+
         const started = Date.now();
+        let activeSource = adsbProviders[0]?.id || 'adsb.lol';
         let upstreamStatus = null;
         let errorReason = null;
-        try {
-            const result = await requestWithTimeout(
-                adsbTileUrl(config.adsbBase, DIAGNOSTICS_TILE), {}, DEFAULT_DIAGNOSTICS_TIMEOUT_MS, false
-            );
-            upstreamStatus = result.status;
-            if (!result.ok) errorReason = 'http_error';
-        } catch (error) {
-            errorReason = upstreamIssue('adsb.lol', 'diagnostics', error).reason;
+        for (const provider of adsbProviders) {
+            if (isProviderCoolingDown(provider.id)) continue;
+            try {
+                const result = await requestWithTimeout(
+                    provider.buildUrl(DIAGNOSTICS_TILE), {}, DEFAULT_DIAGNOSTICS_TIMEOUT_MS, false
+                );
+                upstreamStatus = result.status;
+                activeSource = provider.id;
+                if (result.ok) {
+                    errorReason = null;
+                    break;
+                }
+                if (result.status === 429 || result.status === 403) {
+                    noteAdsbRateLimit({ status: result.status }, provider.id);
+                }
+                errorReason = 'http_error';
+            } catch (error) {
+                activeSource = provider.id;
+                errorReason = upstreamIssue(provider.id, 'diagnostics', error).reason;
+            }
         }
-        return {
+        const report = {
             status: errorReason ? 'degraded' : 'ok',
-            source: 'adsb.lol',
+            source: activeSource,
             upstreamStatus,
             errorReason,
             latencyMs: Date.now() - started,
             timestamp: Date.now(),
         };
+        if (!errorReason) {
+            cachedDiagnostics = report;
+            cachedDiagnosticsUntil = Date.now() + DIAGNOSTICS_CACHE_TTL_MS;
+        }
+        return report;
     };
 
     return {

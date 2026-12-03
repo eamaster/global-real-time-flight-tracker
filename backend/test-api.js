@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 const assert = require('node:assert/strict');
-const { readConfig } = require('./lib/config');
+const { readConfig, VALID_FLIGHT_SOURCES } = require('./lib/config');
 
 const origin = 'https://flight-tracker-smoke.example';
 const smokeCases = [
@@ -8,6 +8,7 @@ const smokeCases = [
     ['Diagnostics', '/api/diagnostics', 200],
     ['Local New York', '/api/flights?lat_min=40.2&lon_min=-74.5&lat_max=41.2&lon_max=-73.2', 200],
     ['Regional Europe', '/api/flights?lat_min=38&lon_min=-8&lat_max=60&lon_max=28', 200],
+    ['Wide Europe (Default)', '/api/flights?lat_min=35&lon_min=-15&lat_max=58&lon_max=38', 200],
     ['Wide Europe/Atlantic', '/api/flights?lat_min=20&lon_min=-45&lat_max=68&lon_max=65', 200],
     ['Global overview', '/api/flights?lat_min=-60&lon_min=-180&lat_max=75&lon_max=180', 200],
     ['Search', '/api/search?q=THY', 200],
@@ -34,7 +35,7 @@ async function runSmokeTests(baseOverride, { requireLive = process.env.REQUIRE_L
             const body = status === 204 ? null : await response.json();
             if (status === 200 && path.startsWith('/api/flights?')) {
                 assert.ok(Array.isArray(body.flights));
-                assert.ok(['opensky', 'adsb.lol', 'simulation'].includes(body.source));
+                assert.ok(VALID_FLIGHT_SOURCES.includes(body.source));
                 assert.equal(body.isSimulated, body._fallback);
                 assert.equal(body.isSimulated, body.source === 'simulation');
                 assert.ok(Number.isFinite(body.timestamp));

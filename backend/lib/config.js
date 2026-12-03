@@ -1,20 +1,29 @@
 const ADSB_LOL_BASE = 'https://api.adsb.lol';
+const ADSB_FI_BASE = 'https://opendata.adsb.fi';
 const ADSB_TRACE_BASE = 'https://globe.adsb.lol/data/traces';
 const USER_AGENT = 'global-flight-tracker-api/2.2';
 
-const TILE_CACHE_TTL_MS = 12_000;
-const BBOX_CACHE_TTL_MS = 10_000;
+const TILE_CACHE_TTL_MS = 20_000;
+const BBOX_CACHE_TTL_MS = 15_000;
+const EDGE_TILE_STALE_TTL_S = 180;            // Keep tile snapshots 3m in edge cache as cross-isolate stale fallback
 const STALE_GRACE_TTL_MS = 90_000;            // Serve recent flights on transient 429/timeout
 const SEARCH_CACHE_TTL_MS = 15_000;
 const INFO_CACHE_HIT_TTL_MS = 3_600_000;      // 1 hour
 const INFO_CACHE_MISS_TTL_MS = 180_000;       // 3 minutes
 const TRACK_CACHE_HIT_TTL_MS = 45_000;        // 45 seconds so recent trail points stay fresh
 const TRACK_CACHE_EMPTY_TTL_MS = 20_000;      // 20 seconds
-const CIRCUIT_BREAKER_COOLDOWN_MS = 300_000;  // 5 minutes when OpenSky blocks edge POPs
-const ADSB_RATE_LIMIT_COOLDOWN_MS = 12_000;   // 12 seconds backoff if adsb.lol returns HTTP 429
+const CIRCUIT_BREAKER_COOLDOWN_MS = 60_000;   // 1 minute cooldown when OpenSky fails from edge POPs
+const ADSB_RATE_LIMIT_COOLDOWN_MS = 4_000;    // 4 seconds backoff per provider if HTTP 429 occurs
+const ADSB_MAX_RETRY_AFTER_MS = 30_000;       // Cap Retry-After so a single shared-IP 429 never locks an isolate
+const ADSB_BLOCKED_COOLDOWN_MS = 120_000;     // 2 minutes backoff per provider if HTTP 403 occurs
+const DIAGNOSTICS_CACHE_TTL_MS = 30_000;      // Avoid burning upstream quota on repeated health probes
 
-const DEFAULT_OPENSKY_TIMEOUT_MS = 4_000;
-const DEFAULT_ADSB_TIMEOUT_MS = 6_500;
+const DEFAULT_OPENSKY_TIMEOUT_MS = 9_000;
+const OPENSKY_OAUTH_TIMEOUT_MS = 4_500;
+const DEFAULT_ADSB_TIMEOUT_MS = 7_500;
+const ADSB_PRIMARY_ATTEMPT_RATIO = 0.72;
+const MAX_TILED_FETCH_BUDGET_MS = 10_500;
+const SUFFICIENT_REGIONAL_AIRCRAFT = 150;     // Skip uncached extra regional tile once dense live traffic is loaded
 const DEFAULT_DETAIL_TIMEOUT_MS = 4_500;
 const DEFAULT_DIAGNOSTICS_TIMEOUT_MS = 4_500;
 const MIN_REMAINING_BUDGET_MS = 800;
@@ -33,7 +42,7 @@ const OVERVIEW_BBOX_THRESHOLD_DEG = 80;  // Switch to global corridor overview a
 const ADSB_LOL_MAX_RADIUS_NM = 250;      // Provider maximum point radius (nm)
 const ADSB_LOL_MAX_DIST_NM = ADSB_LOL_MAX_RADIUS_NM;
 const OVERVIEW_HUB_RADIUS_NM = ADSB_LOL_MAX_RADIUS_NM;      // Corridor radius for global zoom hubs
-const MAX_ADSB_TILES = 3;                // Strict cap (<=3 subrequests) to avoid 429s & Worker connection queueing
+const MAX_ADSB_TILES = 2;                // Strict cap (<=2 subrequests) to conserve daily upstream quota & avoid 429s
 const MAX_RETURNED_FLIGHTS = 450;        // Compact response payload (~90 KB) for fast transfer on zoom changes
 const EARTH_RADIUS_NM = 3440.065;        // Mean Earth radius in nautical miles
 
@@ -65,8 +74,10 @@ const MIN_REQUEST_TIMEOUT_MS = 50;
 const PRODUCTION_API_BASE = 'https://global-flight-tracker-api.smah0085.workers.dev';
 const DIAGNOSTICS_TILE = { lat: 51, lon: 10, radiusNm: 25 };
 const OVERVIEW_FALLBACK_SPAN_DEG = 4;
+const VALID_FLIGHT_SOURCES = ['opensky', 'adsb.lol', 'adsb.fi', 'simulation'];
+const PARTIAL_FLIGHTS_CACHE_POLICY = 'public, max-age=5, s-maxage=8';
 const CACHE_POLICY = {
-    '/api/flights': 'public, max-age=8, s-maxage=10, stale-while-revalidate=15',
+    '/api/flights': 'public, max-age=10, s-maxage=15, stale-while-revalidate=30',
     '/api/search': 'public, max-age=10, s-maxage=12',
     '/api/flight-info': 'public, max-age=600, s-maxage=1800',
     '/api/flight-track': 'public, max-age=30, s-maxage=45',
@@ -80,10 +91,12 @@ function readConfig(env = {}, { worker = false } = {}) {
         port: positive(env.PORT, LOCAL_PORT),
         apiBase: base(env.API_BASE, PRODUCTION_API_BASE),
         adsbBase: base(env.ADSB_API_BASE, ADSB_LOL_BASE),
+        adsbFiBase: env.ADSB_FI_API_BASE === '' ? '' : base(env.ADSB_FI_API_BASE, ADSB_FI_BASE),
         adsbTraceBase: base(env.ADSB_TRACE_BASE, ADSB_TRACE_BASE),
         openSkyBase: base(env.OPENSKY_API_BASE, OPENSKY_API_BASE),
         openSkyAuthUrl: base(env.OPENSKY_AUTH_URL, OPENSKY_AUTH_URL),
         openSkyTimeoutMs: positive(env.OPENSKY_TIMEOUT_MS, DEFAULT_OPENSKY_TIMEOUT_MS),
+        openSkyOauthTimeoutMs: positive(env.OPENSKY_OAUTH_TIMEOUT_MS, OPENSKY_OAUTH_TIMEOUT_MS),
         adsbTimeoutMs: positive(env.ADSB_TIMEOUT_MS, DEFAULT_ADSB_TIMEOUT_MS),
         detailTimeoutMs: positive(env.DETAIL_TIMEOUT_MS, DEFAULT_DETAIL_TIMEOUT_MS),
         bboxCacheTtlMs: positive(env.BBOX_CACHE_TTL_MS, BBOX_CACHE_TTL_MS),
@@ -100,7 +113,8 @@ function readConfig(env = {}, { worker = false } = {}) {
 }
 
 const DEFAULT_AI_MODEL = '@cf/google/gemma-4-26b-a4b-it';
-const AI_COMPLETION_TOKENS = 192;
+const FALLBACK_AI_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+const AI_COMPLETION_TOKENS = 512;
 const AI_TEMPERATURE = 0.2;
 const ANALYSIS_LIMITS = {
     heading_degrees: [0, 360],
@@ -110,14 +124,17 @@ const ANALYSIS_LIMITS = {
 };
 
 module.exports = {
-    DEFAULT_AI_MODEL, AI_COMPLETION_TOKENS, AI_TEMPERATURE, ANALYSIS_LIMITS,
-    readConfig, LOCAL_PORT, CACHE_POLICY, TOKEN_DEFAULT_LIFETIME_SECONDS,
-    SIMULATED_FLIGHT_COUNT, MIN_REQUEST_TIMEOUT_MS, DIAGNOSTICS_TILE, OVERVIEW_FALLBACK_SPAN_DEG,
+    DEFAULT_AI_MODEL, FALLBACK_AI_MODEL, AI_COMPLETION_TOKENS, AI_TEMPERATURE, ANALYSIS_LIMITS,
+    readConfig, LOCAL_PORT, CACHE_POLICY, PARTIAL_FLIGHTS_CACHE_POLICY, VALID_FLIGHT_SOURCES,
+    TOKEN_DEFAULT_LIFETIME_SECONDS, SIMULATED_FLIGHT_COUNT, MIN_REQUEST_TIMEOUT_MS,
+    DIAGNOSTICS_TILE, DIAGNOSTICS_CACHE_TTL_MS, OVERVIEW_FALLBACK_SPAN_DEG,
     ADSB_LOL_BASE,
+    ADSB_FI_BASE,
     ADSB_TRACE_BASE,
     USER_AGENT,
     TILE_CACHE_TTL_MS,
     BBOX_CACHE_TTL_MS,
+    EDGE_TILE_STALE_TTL_S,
     STALE_GRACE_TTL_MS,
     SEARCH_CACHE_TTL_MS,
     INFO_CACHE_HIT_TTL_MS,
@@ -126,8 +143,14 @@ module.exports = {
     TRACK_CACHE_EMPTY_TTL_MS,
     CIRCUIT_BREAKER_COOLDOWN_MS,
     ADSB_RATE_LIMIT_COOLDOWN_MS,
+    ADSB_MAX_RETRY_AFTER_MS,
+    ADSB_BLOCKED_COOLDOWN_MS,
     DEFAULT_OPENSKY_TIMEOUT_MS,
+    OPENSKY_OAUTH_TIMEOUT_MS,
     DEFAULT_ADSB_TIMEOUT_MS,
+    ADSB_PRIMARY_ATTEMPT_RATIO,
+    MAX_TILED_FETCH_BUDGET_MS,
+    SUFFICIENT_REGIONAL_AIRCRAFT,
     DEFAULT_DETAIL_TIMEOUT_MS,
     DEFAULT_DIAGNOSTICS_TIMEOUT_MS,
     MIN_REMAINING_BUDGET_MS,

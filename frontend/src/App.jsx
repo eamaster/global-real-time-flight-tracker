@@ -78,6 +78,7 @@ const App = () => {
     const inFlightBboxKeyRef = useRef(null);
     const lastFetchedBboxKeyRef = useRef(null);
     const lastFetchEpochRef = useRef(0);
+    const hasLiveTrafficRef = useRef(false);
     const retryCountRef = useRef(0);
     const mapActionsRef = useRef(null);
 
@@ -163,7 +164,21 @@ const App = () => {
             if (controller.signal.aborted) return;
 
             const snapshot = readFlightSnapshot(data, qBounds);
+
+            // Retry once cleanly before replacing active live traffic with simulated aircraft
+            if (snapshot.isSimulated && retryCountRef.current < 1) {
+                retryCountRef.current += 1;
+                retryScheduled = true;
+                retryTimerRef.current = setTimeout(() => {
+                    fetchFlights({ force: true });
+                }, RETRY_BASE_DELAY_MS);
+                if (hasLiveTrafficRef.current && flightsRef.current.length > 0) {
+                    return;
+                }
+            }
+
             setFlights(snapshot.flights);
+            hasLiveTrafficRef.current = !snapshot.isSimulated && snapshot.flights.length > 0;
             saveOfflineSnapshot(snapshot);
             setLiveSnapshot(snapshot.isSimulated || snapshot.isStale ? null : snapshot);
             setCoverageMode(snapshot.coverageMode);
@@ -171,7 +186,7 @@ const App = () => {
             setLastFetch(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
             lastFetchedBboxKeyRef.current = qKey;
             lastFetchEpochRef.current = Date.now();
-            retryCountRef.current = 0;
+            if (!snapshot.isSimulated) retryCountRef.current = 0;
 
             setStatus(snapshot.flights.length === 0 ? STATUS.EMPTY : STATUS.SUCCESS);
 

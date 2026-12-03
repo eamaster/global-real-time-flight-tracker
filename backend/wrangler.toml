@@ -4,9 +4,7 @@ compatibility_date = "2024-09-23"
 workers_dev = true
 preview_urls = false
 
-# Run close to upstream APIs (OpenSky) to reduce latency/timeouts from edge POPs.
-[placement]
-mode = "smart"
+# Execute at distributed edge POPs rather than concentrating onto one Smart Placement egress IP pool.
 
 # OpenSky credentials are secrets — set once via:
 #   npx wrangler secret put OPENSKY_CLIENT_ID
@@ -17,6 +15,7 @@ mode = "smart"
 
 [vars]
 # Non-secret runtime vars can go here.
+OPENSKY_TIMEOUT_MS = "10000"
 
 [observability]
 enabled = true

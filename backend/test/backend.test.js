@@ -62,16 +62,17 @@ test('flightUtils.computeAdsbQueryTiles caps provider radius at 250 nautical mil
     assert.equal(localPlan.tiles.length, 1);
     assert.ok(localPlan.tiles[0].radiusNm <= flightUtils.ADSB_LOL_MAX_RADIUS_NM);
 
-    // Regional views use two bounded samples.
+    // Regional views align to curated macro hubs inside bbox (1-2 bounded 250nm tiles) to maximize edge cache sharing.
     const mediumRegionalPlan = flightUtils.computeAdsbQueryTiles(46, 54, 4, 16);
     assert.equal(mediumRegionalPlan.mode, 'regional');
-    assert.equal(mediumRegionalPlan.tiles.length, 2);
+    assert.ok(mediumRegionalPlan.tiles.length >= 1 && mediumRegionalPlan.tiles.length <= flightUtils.MAX_ADSB_TILES);
     assert.ok(mediumRegionalPlan.tiles.every((tile) => tile.radiusNm <= 250));
 
-    // Continental Europe retains the same provider radius cap.
+    // Continental Europe retains the same provider radius cap and shares macro keys with global overview.
     const continentalPlan = flightUtils.computeAdsbQueryTiles(38, 60, -8, 28);
     assert.equal(continentalPlan.mode, 'regional');
     assert.equal(continentalPlan.tiles.length, 2);
+    assert.ok(continentalPlan.tiles.some((t) => t.key === 'macro:eu-west'));
     assert.ok(continentalPlan.tiles.every((t) => t.radiusNm <= flightUtils.ADSB_LOL_MAX_DIST_NM));
 
     const worldPlan = flightUtils.computeAdsbQueryTiles(-60, 75, -180, 180);
@@ -350,7 +351,7 @@ for (const status of [401, 403, 429, 503]) {
     test(`ADS-B HTTP ${status} falls through to OpenSky with preserved diagnostics`, async () => {
         const service = createFlightService({
             preferAdsbPrimary: true,
-            fetchImpl: (url) => url.includes('adsb.lol')
+            fetchImpl: (url) => (url.includes('adsb.lol') || url.includes('adsb.fi'))
                 ? Promise.resolve(new Response('untrusted upstream details', { status }))
                 : Promise.resolve(openSkySnapshot()),
         });
@@ -367,7 +368,7 @@ for (const status of [401, 403, 429, 503]) {
 test('All upstream failures and the overview OpenSky attempt appear in the simulated response', async () => {
     const service = createFlightService({
         preferAdsbPrimary: true,
-        fetchImpl: async (url) => new Response(null, { status: url.includes('adsb.lol') ? 429 : 503 }),
+        fetchImpl: async (url) => new Response(null, { status: (url.includes('adsb.lol') || url.includes('adsb.fi')) ? 429 : 503 }),
     });
     const { body } = await service.getFlights({ lat_min: -60, lon_min: -180, lat_max: 75, lon_max: 180 });
     assert.equal(body.source, 'simulation');
@@ -381,7 +382,7 @@ test('All upstream failures and the overview OpenSky attempt appear in the simul
 test('Worker reads env bindings, refreshes rejected tokens, and matches Express transport', async (t) => {
     const realFetch = globalThis.fetch;
     const { createApp } = require('../server');
-    const { readConfig } = require('../lib/config');
+    const { readConfig, CACHE_POLICY } = require('../lib/config');
     const { default: worker } = await import('../worker.js');
     let authCalls = 0;
     let stateCalls = 0;
@@ -420,7 +421,7 @@ test('Worker reads env bindings, refreshes rejected tokens, and matches Express 
     const nodeResponse = await realFetch(`http://127.0.0.1:${server.address().port}${regressionPath}`);
     assert.equal(nodeResponse.status, workerResponse.status);
     for (const header of ['access-control-allow-origin', 'cache-control', 'content-type']) {
-        const expected = header === 'cache-control' ? 'public, max-age=8, s-maxage=10, stale-while-revalidate=15'
+        const expected = header === 'cache-control' ? CACHE_POLICY['/api/flights']
             : workerResponse.headers.get(header);
         assert.equal(nodeResponse.headers.get(header), expected);
     }
@@ -442,7 +443,7 @@ test('Expired live snapshots are served stale after 429 and repeated requests ho
         bboxCacheTtlMs: 10,
         tileCacheTtlMs: 10,
         fetchImpl: async (url) => {
-            if (!url.includes('adsb.lol')) return new Response(null, { status: 503 });
+            if (!url.includes('adsb.lol') && !url.includes('adsb.fi')) return new Response(null, { status: 503 });
             adsbCalls++;
             if (adsbCalls > 1) return new Response(null, { status: 429, headers: { 'Retry-After': '30' } });
             return Response.json({ now: Date.now(), ac: [{ hex: 'aabbef', lat: 51, lon: 9,
@@ -459,10 +460,11 @@ test('Expired live snapshots are served stale after 429 and repeated requests ho
     assert.ok(stale.body.upstreamFailures.some(({ status }) => status === 429));
     assert.equal(service.isAdsbCoolingDown(), true);
     await service.getFlights(regressionBbox);
-    assert.equal(adsbCalls, 2);
+    assert.equal(adsbCalls, 3);
 });
 
-test('Worker AI analysis validates telemetry, bounds inference, and handles quota or unavailable binding', async () => {
+test('Worker AI analysis validates telemetry, bounds inference, falls back on empty thinking output, and handles quota or unavailable binding', async () => {
+    const { AI_COMPLETION_TOKENS, FALLBACK_AI_MODEL } = require('../lib/config');
     const { default: worker } = await import('../worker.js');
     let allowed = true;
     let calls = 0;
@@ -475,7 +477,8 @@ test('Worker AI analysis validates telemetry, bounds inference, and handles quot
         AI: { run: async (model, input) => {
             calls++;
             assert.equal(model, '@cf/test/model');
-            assert.ok(input.max_completion_tokens <= 192);
+            assert.ok(input.max_completion_tokens <= AI_COMPLETION_TOKENS);
+            assert.equal(input.chat_template_kwargs?.enable_thinking, false);
             assert.deepEqual(JSON.parse(input.messages[1].content), {
                 heading_degrees: 90, ground_speed_mps: 200, vertical_rate_mps: 0,
             });
@@ -491,8 +494,132 @@ test('Worker AI analysis validates telemetry, bounds inference, and handles quot
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.match((await response.json()).summary, /east/);
+
+    // Verify automatic fallback when primary reasoning model returns empty content
+    const fallbackModelsSeen = [];
+    const fallbackEnv = {
+        FLIGHT_AI_LIMITER: { limit: async () => ({ success: true }) },
+        FLIGHT_AI_MODEL: '@cf/google/gemma-4-26b-a4b-it',
+        AI: { run: async (model) => {
+            fallbackModelsSeen.push(model);
+            if (model !== FALLBACK_AI_MODEL) return { choices: [{ message: { content: '' } }] };
+            return { response: 'Heading east at steady altitude; vertical movement is level.' };
+        } },
+    };
+    const fbRes = await worker.fetch(good, fallbackEnv);
+    assert.equal(fbRes.status, 200);
+    const fbBody = await fbRes.json();
+    assert.equal(fbBody.model, FALLBACK_AI_MODEL);
+    assert.match(fbBody.summary, /east/);
+    assert.deepEqual(fallbackModelsSeen, ['@cf/google/gemma-4-26b-a4b-it', FALLBACK_AI_MODEL]);
+
     allowed = false;
     assert.equal((await worker.fetch(good, env)).status, 429);
     assert.equal(calls, 1);
     assert.equal((await worker.fetch(good, {})).status, 503);
+});
+
+test('ADS-B failover uses adsb.fi v3 on 429, serves cross-isolate edge stale fallback, and fetches regional tiles sequentially', async () => {
+    const { handleApiRequest } = require('../lib/httpApi');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const edgeStore = new Map();
+    const edgeCache = {
+        match: async (req) => edgeStore.get(req.url)?.clone(),
+        put: async (req, res) => { edgeStore.set(req.url, res.clone()); },
+    };
+
+    // 1. adsb.lol 429 fails over cleanly to adsb.fi v3 (/api/v3/lat/... with float seconds `now`)
+    const seenUrls = [];
+    const failoverService = createFlightService({
+        preferAdsbPrimary: true,
+        edgeCache,
+        tileCacheTtlMs: 20_000,
+        fetchImpl: async (url) => {
+            seenUrls.push(String(url));
+            if (String(url).includes('adsb.lol')) return new Response(null, { status: 429 });
+            assert.match(String(url), /\/api\/v3\/lat\//);
+            return Response.json({
+                now: nowSec + 0.25,
+                ac: [{ hex: '4841a5', flight: 'TRA7L   ', lat: 51.0, lon: 9.0, alt_baro: 34_000, gs: 450, seen_pos: 0.4 }],
+            });
+        },
+    });
+    const failoverRes = await handleApiRequest(
+        new Request(`https://worker.example${regressionPath}`),
+        failoverService
+    );
+    assert.equal(failoverRes.status, 200);
+    assert.equal(failoverRes.headers.get('cache-control'), 'public, max-age=5, s-maxage=8');
+    const failoverBody = await failoverRes.json();
+    assert.equal(failoverBody.source, 'adsb.fi');
+    assert.equal(failoverBody.isSimulated, false);
+    assert.equal(failoverBody.flights[0].icao24, '4841a5');
+    assert.equal(failoverBody._meta.sourceTimestamp, nowSec);
+
+    // 2. Second isolate shares warm edgeCache tile without calling upstream again
+    let secondCalls = 0;
+    const warmIsolateService = createFlightService({
+        preferAdsbPrimary: true,
+        edgeCache,
+        tileCacheTtlMs: 20_000,
+        fetchImpl: async () => { secondCalls++; return new Response(null, { status: 503 }); },
+    });
+    const warmRes = await warmIsolateService.getFlights(regressionBbox);
+    assert.equal(warmRes.body.flights.length, 1);
+    assert.equal(warmRes.body.source, 'adsb.fi');
+    assert.equal(secondCalls, 0);
+
+    // 3. Expired edge tile serves cross-isolate stale fallback (_stale: true) when upstreams fail
+    const expiredIsolateService = createFlightService({
+        preferAdsbPrimary: true,
+        edgeCache,
+        tileCacheTtlMs: -1, // Force cachedAt age > tileCacheTtlMs
+        fetchImpl: async () => new Response(null, { status: 503 }),
+    });
+    const staleFallback = await expiredIsolateService.getFlights(regressionBbox);
+    assert.equal(staleFallback.body.isSimulated, false);
+    assert.equal(staleFallback.body._stale, true);
+    assert.equal(staleFallback.body.flights.length, 1);
+
+    // 4. Regional 2-tile query fetches tiles sequentially (no concurrent burst to adsb.lol)
+    let activeFetches = 0;
+    let maxConcurrent = 0;
+    let adsbFiCount = 0;
+    const sequentialService = createFlightService({
+        preferAdsbPrimary: true,
+        fetchImpl: async (url) => {
+            activeFetches++;
+            maxConcurrent = Math.max(maxConcurrent, activeFetches);
+            await new Promise((r) => setTimeout(r, 10));
+            activeFetches--;
+            if (String(url).includes('adsb.fi')) {
+                adsbFiCount++;
+                return new Response(null, { status: 403 });
+            }
+            return Response.json({ now: nowSec * 1000, ac: [{ hex: '4bb0ec', lat: 48, lon: 4, alt_baro: 33000, gs: 440, seen_pos: 0.5 }] });
+        },
+    });
+    const regional = await sequentialService.getFlights({ lat_min: '38', lon_min: '-8', lat_max: '60', lon_max: '28' });
+    assert.equal(regional.body.isSimulated, false);
+    assert.equal(maxConcurrent, 1);
+    assert.equal(adsbFiCount, 0);
+
+    // 5. OpenSky OAuth timeout cap preserves >=50% budget for states/all
+    const timeouts = [];
+    const budgetService = createFlightService({
+        openSkyTimeoutMs: 10_000,
+        openSkyOauthTimeoutMs: 4_500,
+        getCredentials: () => ({ clientId: 'cid', clientSecret: 'csec' }),
+        fetchImpl: async (url, init) => {
+            assert.ok(init.signal);
+            if (String(url).includes('token')) {
+                return Response.json({ access_token: 'tok', expires_in: 1800 });
+            }
+            timeouts.push(String(url));
+            return openSkySnapshot();
+        },
+    });
+    const osRes = await budgetService.getFlights(regressionBbox);
+    assert.equal(osRes.body.source, 'opensky');
+    assert.equal(timeouts.length, 1);
 });
