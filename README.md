@@ -7,7 +7,7 @@
 
 A full-stack, real-time global aviation radar web application built with **React 18**, **Vite 5**, and **Mapbox GL JS v3**, backed by a unified **Node.js / Express** and **Cloudflare Workers** telemetry engine.
 
-**Live Application:** https://hesam.me/global-real-time-flight-tracker/
+**Live Application:** https://eamaster.github.io/global-real-time-flight-tracker/
 
 ---
 
