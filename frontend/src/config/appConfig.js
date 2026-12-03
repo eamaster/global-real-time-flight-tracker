@@ -48,6 +48,8 @@ export const SEARCH_REQUEST_TIMEOUT_MS = positive(env.VITE_SEARCH_REQUEST_TIMEOU
 export const DETAIL_REQUEST_TIMEOUT_MS = positive(env.VITE_DETAIL_REQUEST_TIMEOUT_MS, 8_000);
 export const MAX_FETCH_RETRIES = 2;
 export const RETRY_BASE_DELAY_MS = positive(env.VITE_RETRY_BASE_DELAY_MS, 1_500);
+export const SIMULATED_RETRY_MAX = 2;
+export const SIMULATED_RETRY_DELAY_MS = positive(env.VITE_SIMULATED_RETRY_DELAY_MS, 2_500);
 export const TRANSIENT_TOAST_DURATION_MS = 4_500;
 
 // Dead-reckoning & smooth blending constants

@@ -623,3 +623,94 @@ test('ADS-B failover uses adsb.fi v3 on 429, serves cross-isolate edge stale fal
     assert.equal(osRes.body.source, 'opensky');
     assert.equal(timeouts.length, 1);
 });
+
+test('Workers KV persists tiles across isolates with write throttling, passes optional adsbApiKey, and diagnostics never poisons cooldown', async () => {
+    const kvMap = new Map();
+    let kvWrites = 0;
+    const kvStore = {
+        get: async (key) => (kvMap.has(key) ? JSON.parse(kvMap.get(key)) : null),
+        put: async (key, val) => { kvWrites++; kvMap.set(key, val); },
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    let capturedApiKey = null;
+    const writerService = createFlightService({
+        preferAdsbPrimary: true,
+        kvStore,
+        adsbApiKey: 'test-adsb-key',
+        tileCacheTtlMs: 20_000,
+        fetchImpl: async (_url, init) => {
+            capturedApiKey = init?.headers?.['x-api-key'] || null;
+            return Response.json({
+                now: nowSec * 1000,
+                ac: [{ hex: '4bb0ec', flight: 'THY1  ', lat: 51.0, lon: 9.0, alt_baro: 34_000, gs: 460, seen_pos: 0.5 }],
+            });
+        },
+    });
+    const first = await writerService.getFlights(regressionBbox);
+    assert.equal(first.body.flights.length, 1);
+    assert.equal(capturedApiKey, 'test-adsb-key');
+    assert.equal(kvWrites, 1);
+
+    // Cold isolate reads warm KV without calling upstream
+    let upstreamHits = 0;
+    const coldFreshService = createFlightService({
+        preferAdsbPrimary: true,
+        kvStore,
+        tileCacheTtlMs: 20_000,
+        fetchImpl: async () => { upstreamHits++; return new Response(null, { status: 429 }); },
+    });
+    const kvFresh = await coldFreshService.getFlights(regressionBbox);
+    assert.equal(kvFresh.body.isSimulated, false);
+    assert.equal(kvFresh.body._stale, false);
+    assert.equal(kvFresh.body.flights[0].icao24, '4bb0ec');
+    assert.equal(upstreamHits, 0);
+
+    // Expired KV snapshot rescues cold isolate when all upstreams fail (serving _stale instead of simulation)
+    const coldStaleService = createFlightService({
+        preferAdsbPrimary: true,
+        kvStore,
+        tileCacheTtlMs: -1,
+        fetchImpl: async () => new Response(null, { status: 429 }),
+    });
+    const kvStale = await coldStaleService.getFlights(regressionBbox);
+    assert.equal(kvStale.body.isSimulated, false);
+    assert.equal(kvStale.body._stale, true);
+    assert.equal(kvStale.body.flights.length, 1);
+
+    // Diagnostics 429/403 must NOT poison adsbCooldownByProvider
+    const diagService = createFlightService({
+        preferAdsbPrimary: true,
+        fetchImpl: async () => new Response(null, { status: 429 }),
+    });
+    const diag = await diagService.getDiagnostics();
+    assert.equal(diag.status, 'degraded');
+    assert.equal(diagService.isAdsbCoolingDown('adsb.lol'), false);
+
+    // Covering macro sector (us-east covers NYC) warmed via cron rescues local NYC viewport from KV
+    assert.equal(flightUtils.findCoveringMacroSector(40.2, 41.2, -74.5, -73.2)?.id, 'us-east');
+    const nyKvMap = new Map();
+    const nyKvStore = {
+        get: async (key) => (nyKvMap.has(key) ? JSON.parse(nyKvMap.get(key)) : null),
+        put: async (key, val) => { nyKvMap.set(key, val); },
+    };
+    const cronService = createFlightService({
+        preferAdsbPrimary: true,
+        kvStore: nyKvStore,
+        fetchImpl: async () => Response.json({
+            now: nowSec * 1000,
+            ac: [{ hex: 'aabbef', flight: 'DAL42 ', lat: 40.7, lon: -73.9, alt_baro: 18_000, gs: 380, seen_pos: 0.4 }],
+        }),
+    });
+    await cronService.warmMacroSector('us-east');
+    const nyRescuedService = createFlightService({
+        preferAdsbPrimary: true,
+        kvStore: nyKvStore,
+        tileCacheTtlMs: 20_000,
+        fetchImpl: async () => new Response(null, { status: 429 }),
+    });
+    const nyRes = await nyRescuedService.getFlights({ lat_min: '40.2', lon_min: '-74.5', lat_max: '41.2', lon_max: '-73.2' });
+    assert.equal(nyRes.body.isSimulated, false);
+    assert.equal(nyRes.body.flights.length, 1);
+    assert.equal(nyRes.body.flights[0].icao24, 'aabbef');
+});

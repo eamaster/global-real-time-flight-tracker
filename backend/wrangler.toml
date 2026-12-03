@@ -15,7 +15,14 @@ preview_urls = false
 
 [vars]
 # Non-secret runtime vars can go here.
-OPENSKY_TIMEOUT_MS = "10000"
+OPENSKY_TIMEOUT_MS = "4500"
+
+[[kv_namespaces]]
+binding = "FLIGHT_CACHE"
+id = "81e0ce3053264eeab41d3e78cf3ccee1"
+
+[triggers]
+crons = ["*/15 * * * *"]
 
 [observability]
 enabled = true

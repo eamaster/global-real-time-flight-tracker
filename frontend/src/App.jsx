@@ -23,6 +23,8 @@ import {
     SEARCH_REQUEST_TIMEOUT_MS,
     MAX_FETCH_RETRIES,
     RETRY_BASE_DELAY_MS,
+    SIMULATED_RETRY_MAX,
+    SIMULATED_RETRY_DELAY_MS,
     TRANSIENT_TOAST_DURATION_MS,
 } from './config/appConfig';
 import { quantizeBounds, normalizeIcao24, normalizeFlightTelemetry, readFlightSnapshot } from './utils/trackUtils';
@@ -165,14 +167,14 @@ const App = () => {
 
             const snapshot = readFlightSnapshot(data, qBounds);
 
-            // Retry once cleanly before replacing active live traffic with simulated aircraft
-            if (snapshot.isSimulated && retryCountRef.current < 1) {
+            // Auto-retry cleanly past backend cooldown before flashing simulated flights on cold load or over live traffic
+            if (snapshot.isSimulated && retryCountRef.current < SIMULATED_RETRY_MAX) {
                 retryCountRef.current += 1;
                 retryScheduled = true;
                 retryTimerRef.current = setTimeout(() => {
                     fetchFlights({ force: true });
-                }, RETRY_BASE_DELAY_MS);
-                if (hasLiveTrafficRef.current && flightsRef.current.length > 0) {
+                }, SIMULATED_RETRY_DELAY_MS * retryCountRef.current);
+                if (flightsRef.current.length === 0 || hasLiveTrafficRef.current) {
                     return;
                 }
             }

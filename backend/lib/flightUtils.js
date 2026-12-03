@@ -379,6 +379,27 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
     };
 };
 
+const findCoveringMacroSector = (minLat, maxLat, minLon, maxLon) => {
+    const centerLat = (minLat + maxLat) / 2;
+    const centerLon = (minLon + maxLon) / 2;
+    let best = null;
+    for (const sector of GLOBAL_MACRO_SECTORS) {
+        const cornerDists = [
+            greatCircleDistanceNm(sector.lat, sector.lon, minLat, minLon),
+            greatCircleDistanceNm(sector.lat, sector.lon, minLat, maxLon),
+            greatCircleDistanceNm(sector.lat, sector.lon, maxLat, minLon),
+            greatCircleDistanceNm(sector.lat, sector.lon, maxLat, maxLon),
+        ];
+        if (Math.max(...cornerDists) <= sector.radiusNm) {
+            const centerDist = greatCircleDistanceNm(sector.lat, sector.lon, centerLat, centerLon);
+            if (!best || centerDist < best.centerDist) {
+                best = { sector, centerDist };
+            }
+        }
+    }
+    return best?.sector ?? null;
+};
+
 /**
  * Map adsb.lol source type string to OpenSky position_source code.
  */
@@ -733,6 +754,7 @@ module.exports = {
     processFlightStates,
     bboxCenterAndRadiusNm,
     computeAdsbQueryTiles,
+    findCoveringMacroSector,
     adsbLolToOpenSkyState,
     adsbLolToFlightObject,
     dedupeAndLimitFlights,

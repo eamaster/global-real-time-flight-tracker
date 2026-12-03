@@ -22,6 +22,7 @@ const {
     CIRCUIT_BREAKER_COOLDOWN_MS, ADSB_RATE_LIMIT_COOLDOWN_MS, ADSB_MAX_RETRY_AFTER_MS,
     ADSB_BLOCKED_COOLDOWN_MS, DEFAULT_ADSB_TIMEOUT_MS, ADSB_PRIMARY_ATTEMPT_RATIO,
     MAX_TILED_FETCH_BUDGET_MS, SUFFICIENT_REGIONAL_AIRCRAFT, EDGE_TILE_STALE_TTL_S,
+    KV_TILE_TTL_S, KV_WRITE_INTERVAL_MS, KV_MAX_AIRCRAFT_PER_TILE,
     DEFAULT_DIAGNOSTICS_TIMEOUT_MS, MIN_REMAINING_BUDGET_MS,
 } = require('./config');
 
@@ -34,10 +35,12 @@ function normalizeEpochSec(raw) {
 
 function buildAdsbProviders(config) {
     const formatCoords = ({ lat, lon, radiusNm }) => `${lat.toFixed(4)}/lon/${lon.toFixed(4)}/dist/${radiusNm}`;
+    const adsbLolHeaders = config.adsbApiKey ? { 'x-api-key': config.adsbApiKey } : {};
     const providers = [
         {
             id: 'adsb.lol',
             base: config.adsbBase,
+            headers: adsbLolHeaders,
             buildUrl: (tile) => `${config.adsbBase}/v2/lat/${formatCoords(tile)}`,
             extractAircraft: (payload) => (Array.isArray(payload?.ac) ? payload.ac : null),
         },
@@ -46,6 +49,7 @@ function buildAdsbProviders(config) {
         providers.push({
             id: 'adsb.fi',
             base: config.adsbFiBase,
+            headers: {},
             buildUrl: (tile) => `${config.adsbFiBase}/api/v3/lat/${formatCoords(tile)}`,
             extractAircraft: (payload) => (Array.isArray(payload?.ac)
                 ? payload.ac
@@ -57,6 +61,14 @@ function buildAdsbProviders(config) {
 
 function tileEdgeCacheRequest(tileKey) {
     return new Request(`https://flight-tile-cache.internal/v1/${encodeURIComponent(tileKey)}`);
+}
+
+function compactAircraftForStorage(aircraft) {
+    return (Array.isArray(aircraft) ? aircraft : [])
+        .filter((ac) => ac && ac.alt_baro !== 'ground' && ac.alt_baro !== 0 &&
+            Number.isFinite(ac.lat ?? ac.lastPosition?.lat) &&
+            Number.isFinite(ac.lon ?? ac.lastPosition?.lon))
+        .slice(0, KV_MAX_AIRCRAFT_PER_TILE);
 }
 
 function upstreamIssue(source, phase, error) {
@@ -182,6 +194,8 @@ function createFlightService(options = {}) {
     const config = { ...readConfig(), ...options };
     const fetchImpl = options.fetchImpl || ((...args) => globalThis.fetch(...args));
     const edgeCache = options.edgeCache ?? null;
+    const kvStore = options.kvStore ?? null;
+    const kvWriteTimestamps = new Map();
     const { getCredentials, openSkyTimeoutMs, adsbTimeoutMs, detailTimeoutMs } = config;
     const preferAdsbPrimary = options.preferAdsbPrimary ?? options.preferParallelRace ?? config.preferAdsbPrimary;
     const adsbProviders = buildAdsbProviders(config);
@@ -384,9 +398,60 @@ function createFlightService(options = {}) {
         baseUrl: config.openSkyBase,
     };
 
+    const readPersistedTile = async (tileKey) => {
+        if (edgeCache) {
+            try {
+                const edgeHit = await edgeCache.match(tileEdgeCacheRequest(tileKey));
+                if (edgeHit) {
+                    const snapshot = await edgeHit.json();
+                    if (Array.isArray(snapshot?.aircraft)) return snapshot;
+                }
+            } catch (_) {
+                // Non-fatal edge cache read miss
+            }
+        }
+        if (kvStore) {
+            try {
+                const kvHit = await kvStore.get(`tile:${tileKey}`, 'json');
+                if (Array.isArray(kvHit?.aircraft)) return kvHit;
+            } catch (_) {
+                // Non-fatal KV read miss
+            }
+        }
+        return null;
+    };
+
+    const writePersistedTile = (tileKey, snapshot, prevKvWrittenAt, ctx) => {
+        if (edgeCache) {
+            const writePromise = edgeCache.put(
+                tileEdgeCacheRequest(tileKey),
+                Response.json(snapshot, { headers: { 'Cache-Control': `public, max-age=${EDGE_TILE_STALE_TTL_S}` } })
+            ).catch(() => {});
+            ctx?.waitUntil?.(writePromise);
+        }
+        if (kvStore) {
+            const now = Date.now();
+            const lastWrite = Math.max(prevKvWrittenAt || 0, kvWriteTimestamps.get(tileKey) || 0);
+            if ((now - lastWrite) >= KV_WRITE_INTERVAL_MS) {
+                kvWriteTimestamps.set(tileKey, now);
+                const compact = {
+                    aircraft: compactAircraftForStorage(snapshot.aircraft),
+                    timestamp: snapshot.timestamp,
+                    source: snapshot.source,
+                    cachedAt: snapshot.cachedAt,
+                    kvWrittenAt: now,
+                };
+                const kvPromise = kvStore
+                    .put(`tile:${tileKey}`, JSON.stringify(compact), { expirationTtl: KV_TILE_TTL_S })
+                    .catch(() => {});
+                ctx?.waitUntil?.(kvPromise);
+            }
+        }
+    };
+
     /**
      * Fetch one quantized ADS-B tile in provider priority order (adsb.lol -> adsb.fi v3)
-     * with RAM cache, POP-wide edge Cache API fresh+stale fallback, and per-provider cooldowns.
+     * with RAM cache, persistent edge/KV fresh+stale fallback, and per-provider cooldowns.
      */
     const fetchAdsbTile = async (tile, ctx = null, budgetMs = adsbTimeoutMs) => {
         const cached = tileCache.get(tile.key);
@@ -394,27 +459,20 @@ function createFlightService(options = {}) {
 
         return coalesce(`tile:${tile.key}`, async () => {
             const tileIssues = [];
-            let edgeStale = null;
+            let persistedStale = null;
+            let prevKvWrittenAt = 0;
 
-            if (edgeCache) {
-                try {
-                    const edgeHit = await edgeCache.match(tileEdgeCacheRequest(tile.key));
-                    if (edgeHit) {
-                        const snapshot = await edgeHit.json();
-                        if (Array.isArray(snapshot?.aircraft)) {
-                            const ageMs = Number.isFinite(snapshot.cachedAt)
-                                ? Math.max(0, Date.now() - snapshot.cachedAt)
-                                : Infinity;
-                            if (ageMs <= config.tileCacheTtlMs) {
-                                tileCache.set(tile.key, snapshot, config.tileCacheTtlMs);
-                                return { ...snapshot, issues: tileIssues };
-                            }
-                            edgeStale = snapshot;
-                        }
-                    }
-                } catch (_) {
-                    // Non-fatal edge cache read miss
+            const persisted = await readPersistedTile(tile.key);
+            if (persisted) {
+                prevKvWrittenAt = Number(persisted.kvWrittenAt) || 0;
+                const ageMs = Number.isFinite(persisted.cachedAt)
+                    ? Math.max(0, Date.now() - persisted.cachedAt)
+                    : Infinity;
+                if (ageMs <= config.tileCacheTtlMs) {
+                    tileCache.set(tile.key, persisted, config.tileCacheTtlMs);
+                    return { ...persisted, issues: tileIssues };
                 }
+                persistedStale = persisted;
             }
 
             const orderedProviders = [
@@ -445,7 +503,11 @@ function createFlightService(options = {}) {
                     : remainingMs;
 
                 const fetchProviderOnce = async (timeout) => {
-                    const payload = await fetchJsonWithTimeout(provider.buildUrl(tile), {}, timeout);
+                    const payload = await fetchJsonWithTimeout(
+                        provider.buildUrl(tile),
+                        { headers: provider.headers },
+                        timeout
+                    );
                     const aircraft = provider.extractAircraft(payload);
                     if (!aircraft) {
                         throw Object.assign(new Error('Invalid ADS-B payload'), { code: 'invalid_payload' });
@@ -473,15 +535,7 @@ function createFlightService(options = {}) {
                         }
                     }
                     tileCache.set(tile.key, snapshot, config.tileCacheTtlMs);
-
-                    if (edgeCache) {
-                        const writePromise = edgeCache.put(
-                            tileEdgeCacheRequest(tile.key),
-                            Response.json(snapshot, { headers: { 'Cache-Control': `public, max-age=${EDGE_TILE_STALE_TTL_S}` } })
-                        ).catch(() => {});
-                        ctx?.waitUntil?.(writePromise);
-                    }
-
+                    writePersistedTile(tile.key, snapshot, prevKvWrittenAt, ctx);
                     return { ...snapshot, issues: tileIssues };
                 } catch (error) {
                     if ((error?.status === 429 || error?.status === 403) && !error.code) {
@@ -491,12 +545,31 @@ function createFlightService(options = {}) {
                 }
             }
 
-            const stale = tileCache.getStale(tile.key) || edgeStale;
+            const stale = tileCache.getStale(tile.key) || persistedStale;
             if (stale) {
                 return { ...stale, stale: true, issues: tileIssues };
             }
             throw Object.assign(new Error('All ADS-B providers failed for tile'), { tileIssues });
         });
+    };
+
+    const readMacroCover = async (minLat, maxLat, minLon, maxLon) => {
+        const covering = flightUtils.findCoveringMacroSector(minLat, maxLat, minLon, maxLon);
+        if (!covering) return null;
+        const macroKey = `macro:${covering.id}`;
+        const ramFresh = tileCache.get(macroKey);
+        if (ramFresh) return { snapshot: ramFresh, fresh: true };
+        const persisted = await readPersistedTile(macroKey);
+        if (persisted) {
+            const ageMs = Number.isFinite(persisted.cachedAt) ? Math.max(0, Date.now() - persisted.cachedAt) : Infinity;
+            if (ageMs <= config.tileCacheTtlMs) {
+                tileCache.set(macroKey, persisted, config.tileCacheTtlMs);
+                return { snapshot: persisted, fresh: true };
+            }
+            return { snapshot: persisted, fresh: false };
+        }
+        const ramStale = tileCache.getStale(macroKey);
+        return ramStale ? { snapshot: ramStale, fresh: false } : null;
     };
 
     const fetchFlightsFromAdsbTiled = async (bbox, issues, ctx = null) => {
@@ -506,34 +579,50 @@ function createFlightService(options = {}) {
         const tiledDeadlineAt = Date.now() + totalBudget;
         const tiles = [];
 
-        // Fetch tiles sequentially so warm edge hits resolve immediately without bursting upstream providers
-        for (const tile of plan.tiles) {
-            const remainingMs = tiledDeadlineAt - Date.now();
-            const freshAircraftCount = tiles.reduce(
-                (sum, t) => sum + (!t.stale && Array.isArray(t.aircraft) ? t.aircraft.length : 0),
-                0
-            );
-            // Once a dense regional tile already supplied abundant live traffic, avoid burning extra upstream quota unless warm
-            if (plan.mode === 'regional' && freshAircraftCount >= SUFFICIENT_REGIONAL_AIRCRAFT && !tileCache.get(tile.key)) {
-                break;
+        // If a local viewport is fully covered by an already-fresh macro hub in RAM/KV, serve immediately (0 upstream calls)
+        let macroRescue = null;
+        if (plan.mode === 'local') {
+            macroRescue = await readMacroCover(minLat, maxLat, minLon, maxLon);
+            if (macroRescue?.fresh) {
+                tiles.push({ ...macroRescue.snapshot, issues: [] });
             }
-            if (freshAircraftCount > 0 && remainingMs < 2_500) {
-                break;
-            }
-            if (remainingMs < MIN_REQUEST_TIMEOUT_MS) {
-                break;
-            }
-            try {
-                const value = await fetchAdsbTile(tile, ctx, remainingMs);
-                tiles.push(value);
-                if (Array.isArray(value.issues)) issues.push(...value.issues);
-            } catch (reason) {
-                if (Array.isArray(reason?.tileIssues)) {
-                    issues.push(...reason.tileIssues);
-                } else {
-                    issues.push(upstreamIssue('adsb.lol', 'states', reason));
+        }
+
+        // Fetch tiles sequentially so warm edge/KV hits resolve immediately without bursting upstream providers
+        if (!tiles.length) {
+            for (const tile of plan.tiles) {
+                const remainingMs = tiledDeadlineAt - Date.now();
+                const freshAircraftCount = tiles.reduce(
+                    (sum, t) => sum + (!t.stale && Array.isArray(t.aircraft) ? t.aircraft.length : 0),
+                    0
+                );
+                // Once a dense regional tile already supplied abundant live traffic, avoid burning extra upstream quota unless warm
+                if (plan.mode === 'regional' && freshAircraftCount >= SUFFICIENT_REGIONAL_AIRCRAFT && !tileCache.get(tile.key)) {
+                    break;
+                }
+                if (freshAircraftCount > 0 && remainingMs < 2_500) {
+                    break;
+                }
+                if (remainingMs < MIN_REQUEST_TIMEOUT_MS) {
+                    break;
+                }
+                try {
+                    const value = await fetchAdsbTile(tile, ctx, remainingMs);
+                    tiles.push(value);
+                    if (Array.isArray(value.issues)) issues.push(...value.issues);
+                } catch (reason) {
+                    if (Array.isArray(reason?.tileIssues)) {
+                        issues.push(...reason.tileIssues);
+                    } else {
+                        issues.push(upstreamIssue('adsb.lol', 'states', reason));
+                    }
                 }
             }
+        }
+
+        // Rescue local viewports from a covering persisted macro hub before falling back to simulated flights
+        if (!tiles.length && macroRescue?.snapshot) {
+            tiles.push({ ...macroRescue.snapshot, stale: true, issues: [] });
         }
 
         if (!tiles.length) return null;
@@ -864,19 +953,15 @@ function createFlightService(options = {}) {
         let upstreamStatus = null;
         let errorReason = null;
         for (const provider of adsbProviders) {
-            if (isProviderCoolingDown(provider.id)) continue;
             try {
                 const result = await requestWithTimeout(
-                    provider.buildUrl(DIAGNOSTICS_TILE), {}, DEFAULT_DIAGNOSTICS_TIMEOUT_MS, false
+                    provider.buildUrl(DIAGNOSTICS_TILE), { headers: provider.headers }, DEFAULT_DIAGNOSTICS_TIMEOUT_MS, false
                 );
                 upstreamStatus = result.status;
                 activeSource = provider.id;
                 if (result.ok) {
                     errorReason = null;
                     break;
-                }
-                if (result.status === 429 || result.status === 403) {
-                    noteAdsbRateLimit({ status: result.status }, provider.id);
                 }
                 errorReason = 'http_error';
             } catch (error) {
@@ -899,6 +984,16 @@ function createFlightService(options = {}) {
         return report;
     };
 
+    const warmMacroSector = async (sectorId, ctx = null) => {
+        const sector = flightUtils.GLOBAL_MACRO_SECTORS.find((s) => s.id === sectorId);
+        if (!sector) return null;
+        return fetchAdsbTile(
+            { key: `macro:${sector.id}`, lat: sector.lat, lon: sector.lon, radiusNm: sector.radiusNm },
+            ctx,
+            adsbTimeoutMs
+        );
+    };
+
     return {
         getOpenSkyToken,
         getFlights,
@@ -906,6 +1001,7 @@ function createFlightService(options = {}) {
         getFlightTrack,
         searchFlights,
         getDiagnostics,
+        warmMacroSector,
         isOpenSkyCircuitOpen,
         isAdsbCoolingDown,
     };
