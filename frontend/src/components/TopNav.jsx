@@ -1,6 +1,5 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
 import {
-    RadarLogoIcon,
     SearchIcon,
     CloseIcon,
     RefreshIcon,
@@ -8,6 +7,7 @@ import {
     ClockIcon,
     CrosshairIcon,
 } from './Icons';
+import { BRAND_ICON_URL } from '../config/appConfig';
 import { formatAltitudeShort, formatSpeed } from '../utils/trackUtils';
 
 const TopNav = ({
@@ -163,9 +163,7 @@ const TopNav = ({
                     title="Reset map to default view"
                     aria-label="Global Flight Tracker — Reset map view"
                 >
-                    <span className="brand-icon-wrap">
-                        <RadarLogoIcon size={22} />
-                    </span>
+                    <img className="brand-icon" src={BRAND_ICON_URL} alt="" />
                     <span className="brand-text-group">
                         <span className="brand-title">Global Flight Tracker</span>
                         <span className="brand-subtitle">
