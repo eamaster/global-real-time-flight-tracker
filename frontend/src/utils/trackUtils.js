@@ -457,6 +457,7 @@ export function readFlightSnapshot(data, bounds) {
         coverageMode: data._meta?.coverageMode || (overview ? 'overview' : 'local'),
         sourceTimestampSec: data._meta?.sourceTimestamp ?? Math.floor(Date.now() / 1000),
         isSimulated,
+        isStale: Boolean(data._stale),
         warning,
     };
 }

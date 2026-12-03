@@ -54,3 +54,6 @@ export const ANIMATION_FRAME_INTERVAL_MS = 50; // 20 Hz GeoJSON updates — smoo
 export const TRAIL_HEAD_SYNC_MS = 250;         // 4 Hz live trail-tip sync to moving aircraft nose
 export const MAX_EXTRAPOLATION_SECONDS = 32;   // Stop extrapolating if data goes stale offline
 export const CORRECTION_BLEND_MS = 2_800;      // Smoothly blend poll corrections over 2.8s
+
+export const FLIGHT_ANALYSIS_PATH = '/api/flight-analysis';
+export const ANALYSIS_REQUEST_TIMEOUT_MS = positive(env.VITE_ANALYSIS_REQUEST_TIMEOUT_MS, 15_000);

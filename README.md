@@ -19,6 +19,9 @@ A full-stack, real-time global aviation radar web application built with **React
 - **Aircraft, Airline & Country Enrichment** — Resolves registration countries from ICAO 24-bit hex blocks and tail prefixes, decodes aircraft models and airline callsigns, and applies a level-flight deadband (`±100 ft/min`) to vertical rate indicators.
 - **Instant & Worldwide Flight Search** — Responsive cockpit header with `/` keyboard shortcut, instant autocomplete across visible traffic, and worldwide lookup by callsign, ICAO24 hex, or tail registration.
 
+- **Installable offline PWA** — Install through a supported browser. After opening the app online, reopen it offline to inspect the last saved live aircraft table, including its capture time and positions. Live maps, searches, and AI analysis require connectivity.
+- **Movement analysis** — Select a recent live aircraft for a short constant-course projection calculated from ADS-B telemetry. Use **Explain with AI** to interpret its ground track, speed, and vertical rate using Workers AI. The projection assumes steady speed and heading.
+
 ---
 
 ## Architecture
@@ -228,6 +231,26 @@ rerun the deployment from an authenticated GitHub CLI, use:
 gh workflow run deploy.yml --ref main
 gh run list --workflow deploy.yml --branch main --limit 1
 ```
+
+### Workers AI setup
+
+Deploy the Worker from this release to activate the AI and rate-limit bindings.
+`FLIGHT_AI_MODEL` overrides the default Gemma 4 26B model, and setting
+`FLIGHT_AI_ENABLED=false` disables inference. The public endpoint accepts only
+bounded numeric telemetry, runs on demand, and rate-limits requests per client
+at each Cloudflare location. Workers AI usage draws from the account's free
+allocation. Keep the account on Workers Free if usage must stop at that allocation.
+
+Keep existing deployment variables when upgrading. From `backend/`:
+
+```bash
+npm ci
+npm run check:worker
+npm run deploy -- --keep-vars
+REQUIRE_LIVE=1 npm run smoke
+```
+
+Open a live aircraft and use **Explain with AI** to verify the binding after deployment.
 
 ---
 

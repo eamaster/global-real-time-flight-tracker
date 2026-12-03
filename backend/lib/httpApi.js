@@ -26,12 +26,17 @@ function shouldCache(path, body) {
     }
 }
 
-async function handleApiRequest(request, service, { cache, ctx } = {}) {
+async function handleApiRequest(request, service, { cache, ctx, analyze } = {}) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
     if (request.method !== 'GET') return jsonResponse({ message: 'Method Not Allowed' }, 405);
 
     const url = new URL(request.url);
     const route = url.pathname;
+    if (route === '/api/flight-analysis') {
+        if (!analyze) return jsonResponse({ message: 'AI analysis is unavailable.' }, 503);
+        const result = await analyze(url.searchParams, request);
+        return jsonResponse(result.body, result.status);
+    }
     if (route === '/') return jsonResponse({ service: 'Global Real-Time Flight Tracker API', status: 'ok' });
     if (route === '/api/diagnostics') return jsonResponse(await service.getDiagnostics());
 

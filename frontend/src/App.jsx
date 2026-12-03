@@ -1,5 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import TopNav from './components/TopNav';
+import OfflineFlights from './components/OfflineFlights';
+import FlightAnalysis from './components/FlightAnalysis';
+import { saveOfflineSnapshot } from './utils/offlineSnapshot';
 import FlightMap from './components/FlightMap';
 import {
     AlertTriangleIcon,
@@ -40,6 +43,17 @@ const STATUS = {
 };
 
 const App = () => {
+    const [online, setOnline] = useState(() => navigator.onLine);
+    const [liveSnapshot, setLiveSnapshot] = useState(null);
+    useEffect(() => {
+        const update = () => setOnline(navigator.onLine);
+        window.addEventListener('online', update);
+        window.addEventListener('offline', update);
+        return () => {
+            window.removeEventListener('online', update);
+            window.removeEventListener('offline', update);
+        };
+    }, []);
     const [flights, setFlights] = useState([]);
     const [status, setStatus] = useState(() => (MAPBOX_TOKEN ? STATUS.IDLE : STATUS.MISSING_TOKEN));
     const [banner, setBanner] = useState(null); // { type: 'error' | 'warning' | 'info', text: string, canRetry?: boolean }
@@ -97,7 +111,7 @@ const App = () => {
     }, []);
 
     const fetchFlights = useCallback(async ({ force = false } = {}) => {
-        if (!MAPBOX_TOKEN) return;
+        if (!MAPBOX_TOKEN || !navigator.onLine) return;
         const rawBounds = lastBoundsRef.current;
         if (!rawBounds) return;
         if (document.visibilityState === 'hidden') return;
@@ -150,6 +164,8 @@ const App = () => {
 
             const snapshot = readFlightSnapshot(data, qBounds);
             setFlights(snapshot.flights);
+            saveOfflineSnapshot(snapshot);
+            setLiveSnapshot(snapshot.isSimulated || snapshot.isStale ? null : snapshot);
             setCoverageMode(snapshot.coverageMode);
             setSourceTimestampSec(snapshot.sourceTimestampSec);
             setLastFetch(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
@@ -356,6 +372,9 @@ const App = () => {
     const isEmpty = status === STATUS.EMPTY && !banner;
     const hasMissingToken = status === STATUS.MISSING_TOKEN;
 
+    if (!online) return <OfflineFlights />;
+    const analysisFlight = liveSnapshot?.flights.find((flight) => flight.icao24 === selectedAircraft);
+
     return (
         <div className="App">
             <TopNav
@@ -451,6 +470,7 @@ const App = () => {
                     )}
                 </div>
 
+                {analysisFlight && <FlightAnalysis key={selectedAircraft} flight={analysisFlight} apiBaseUrl={activeApiUrl} />}
                 <FlightMap
                     flights={flights}
                     apiBaseUrl={activeApiUrl}

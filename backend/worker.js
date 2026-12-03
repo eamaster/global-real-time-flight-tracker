@@ -1,16 +1,20 @@
 import configModule from './lib/config.js';
 import flightServiceModule from './lib/flightService.js';
+import analysisModule from './lib/flightAnalysis.js';
 import httpApiModule from './lib/httpApi.js';
 
 const services = new WeakMap();
 
 export default {
     fetch(request, env, ctx) {
-        let service = services.get(env);
-        if (!service) {
-            service = flightServiceModule.createFlightService(configModule.readConfig(env, { worker: true }));
-            services.set(env, service);
+        let configured = services.get(env);
+        if (!configured) {
+            configured = {
+                service: flightServiceModule.createFlightService(configModule.readConfig(env, { worker: true })),
+                analyze: analysisModule.createFlightAnalysis(env),
+            };
+            services.set(env, configured);
         }
-        return httpApiModule.handleApiRequest(request, service, { cache: globalThis.caches?.default, ctx });
+        return httpApiModule.handleApiRequest(request, configured.service, { cache: globalThis.caches?.default, ctx, analyze: configured.analyze });
     },
 };

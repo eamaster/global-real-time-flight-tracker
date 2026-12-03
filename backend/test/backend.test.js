@@ -461,3 +461,38 @@ test('Expired live snapshots are served stale after 429 and repeated requests ho
     await service.getFlights(regressionBbox);
     assert.equal(adsbCalls, 2);
 });
+
+test('Worker AI analysis validates telemetry, bounds inference, and handles quota or unavailable binding', async () => {
+    const { default: worker } = await import('../worker.js');
+    let allowed = true;
+    let calls = 0;
+    const env = {
+        FLIGHT_AI_LIMITER: { limit: async ({ key }) => {
+            assert.equal(key, '192.0.2.1');
+            return { success: allowed };
+        } },
+        FLIGHT_AI_MODEL: '@cf/test/model',
+        AI: { run: async (model, input) => {
+            calls++;
+            assert.equal(model, '@cf/test/model');
+            assert.ok(input.max_completion_tokens <= 192);
+            assert.deepEqual(JSON.parse(input.messages[1].content), {
+                heading_degrees: 90, ground_speed_mps: 200, vertical_rate_mps: 0,
+            });
+            return { choices: [{ message: { content: 'Aircraft is tracking east at a steady altitude.' } }] };
+        } },
+    };
+    const request = (query) => new Request(`https://worker.example/api/flight-analysis?${query}`, {
+        headers: { 'CF-Connecting-IP': '192.0.2.1' },
+    });
+    const good = request('heading_degrees=90&ground_speed_mps=200&vertical_rate_mps=0');
+    assert.equal((await worker.fetch(request('heading_degrees=ignore'), env)).status, 400);
+    const response = await worker.fetch(good, env);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.match((await response.json()).summary, /east/);
+    allowed = false;
+    assert.equal((await worker.fetch(good, env)).status, 429);
+    assert.equal(calls, 1);
+    assert.equal((await worker.fetch(good, {})).status, 503);
+});
