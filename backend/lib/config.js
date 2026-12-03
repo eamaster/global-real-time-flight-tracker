@@ -99,7 +99,18 @@ function readConfig(env = {}, { worker = false } = {}) {
     };
 }
 
+const DEFAULT_AI_MODEL = '@cf/google/gemma-4-26b-a4b-it';
+const AI_COMPLETION_TOKENS = 192;
+const AI_TEMPERATURE = 0.2;
+const ANALYSIS_LIMITS = {
+    heading_degrees: [0, 360],
+    ground_speed_mps: [0, 600],
+    altitude_m: [-1000, 30_000, true],
+    vertical_rate_mps: [-150, 150, true],
+};
+
 module.exports = {
+    DEFAULT_AI_MODEL, AI_COMPLETION_TOKENS, AI_TEMPERATURE, ANALYSIS_LIMITS,
     readConfig, LOCAL_PORT, CACHE_POLICY, TOKEN_DEFAULT_LIFETIME_SECONDS,
     SIMULATED_FLIGHT_COUNT, MIN_REQUEST_TIMEOUT_MS, DIAGNOSTICS_TILE, OVERVIEW_FALLBACK_SPAN_DEG,
     ADSB_LOL_BASE,

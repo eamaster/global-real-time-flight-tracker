@@ -186,3 +186,20 @@ test('flight snapshots validate telemetry and preserve live and simulated feed s
     assert.equal(readFlightSnapshot({ flights: [], _fallback: true }, bounds).isSimulated, true);
     assert.throws(() => readFlightSnapshot({}, bounds), /Invalid flight response/);
 });
+
+test('offline storage keeps the last live snapshot when stale data, simulation, or empty view follows', async (t) => {
+    const { loadOfflineSnapshot, saveOfflineSnapshot } = await import('../src/utils/offlineSnapshot.js');
+    const storage = new Map();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true, value: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    });
+    t.after(() => previous ? Object.defineProperty(globalThis, 'localStorage', previous) : delete globalThis.localStorage);
+    assert.equal(loadOfflineSnapshot(), null);
+    const live = { flights: [{ icao24: 'aabbcc' }], sourceTimestampSec: 123 };
+    saveOfflineSnapshot(live);
+    saveOfflineSnapshot({ ...live, sourceTimestampSec: 124, isStale: true });
+    saveOfflineSnapshot({ ...live, sourceTimestampSec: 125, isSimulated: true });
+    saveOfflineSnapshot({ ...live, sourceTimestampSec: 126, flights: [] });
+    assert.deepEqual(loadOfflineSnapshot(), live);
+});

@@ -696,3 +696,51 @@
     height: 30px;
   }
 }
+
+.offline-flights {
+    max-width: 62rem;
+    margin: 0 auto;
+    padding: 1.25rem;
+    overflow: auto;
+    height: 100dvh;
+}
+
+.offline-flights table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.offline-flights th,
+.offline-flights td {
+    padding: .5rem;
+    border-bottom: 1px solid #334155;
+    text-align: left;
+}
+
+.flight-analysis {
+    position: absolute;
+    bottom: 2rem;
+    left: .75rem;
+    z-index: 4;
+    width: min(23rem, calc(100% - 1.5rem));
+    max-height: 45%;
+    overflow: auto;
+    padding: .75rem;
+    background: #0f172a;
+    color: #e2e8f0;
+    border: 1px solid #475569;
+    border-radius: .5rem;
+}
+
+.flight-analysis summary {
+    cursor: pointer;
+}
+
+.flight-analysis button {
+    margin-top: .5rem;
+    padding: .35rem .65rem;
+    border: 1px solid #64748b;
+    border-radius: .3rem;
+    background: #1e293b;
+    color: inherit;
+}

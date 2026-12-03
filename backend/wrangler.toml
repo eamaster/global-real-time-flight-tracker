@@ -26,3 +26,11 @@ enabled = true
 
 [observability.traces]
 enabled = true
+
+[ai]
+binding = "AI"
+
+[[ratelimits]]
+name = "FLIGHT_AI_LIMITER"
+namespace_id = "592713"
+simple = { limit = 3, period = 60 }
