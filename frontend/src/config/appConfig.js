@@ -8,6 +8,7 @@ const stripTrailingSlash = (url) => (url ? url.trim().replace(/\/+$/, '') : '');
 export const PRODUCTION_API_URL = 'https://global-flight-tracker-api.smah0085.workers.dev';
 
 const env = import.meta.env ?? {};
+export const BRAND_ICON_URL = `${env.BASE_URL ?? "/"}airplane-icon.svg`;
 const envApiUrl = stripTrailingSlash(env.VITE_API_URL);
 const positive = (value, fallback) => Number(value) > 0 && Number.isFinite(Number(value))
     ? Number(value) : fallback;

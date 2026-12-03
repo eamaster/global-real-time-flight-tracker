@@ -48,16 +48,10 @@
   outline-offset: 2px;
 }
 
-.brand-icon-wrap {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.brand-icon {
+  display: block;
   width: 34px;
   height: 34px;
-  border-radius: 9px;
-  background: linear-gradient(135deg, rgba(56, 189, 248, 0.22), rgba(2, 132, 199, 0.35));
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  color: var(--accent-blue);
   flex-shrink: 0;
 }
 
@@ -658,7 +652,7 @@
     font-size: 14px;
   }
 
-  .brand-icon-wrap {
+  .brand-icon {
     width: 30px;
     height: 30px;
   }

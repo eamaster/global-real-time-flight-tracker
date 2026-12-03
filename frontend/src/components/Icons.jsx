@@ -1,14 +1,3 @@
-export const RadarLogoIcon = ({ size = 22 }) => (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <circle cx="12" cy="12" r="9.5" stroke="currentColor" strokeOpacity="0.35" strokeWidth="1.5" />
-        <circle cx="12" cy="12" r="5.5" stroke="currentColor" strokeOpacity="0.55" strokeWidth="1.3" strokeDasharray="3 2" />
-        <path
-            d="M12 4.5L13.5 9.8L18.5 11.6L18.5 13L13.5 12.1L12.9 16.6L15 18V19.2L12 18.3L9 19.2V18L11.1 16.6L10.5 12.1L5.5 13V11.6L10.5 9.8L12 4.5Z"
-            fill="currentColor"
-        />
-    </svg>
-);
-
 export const SearchIcon = ({ size = 16 }) => (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <circle cx="11" cy="11" r="7.5" />
