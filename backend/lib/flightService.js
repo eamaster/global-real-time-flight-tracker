@@ -15,26 +15,40 @@
 const flightUtils = require('./flightUtils');
 const openskyApi = require('./openskyApi');
 
-const ADSB_LOL_BASE = 'https://api.adsb.lol';
-const ADSB_TRACE_BASE = 'https://globe.adsb.lol/data/traces';
-const USER_AGENT = 'global-flight-tracker-api/2.2';
+const {
+    readConfig, TOKEN_DEFAULT_LIFETIME_SECONDS, MIN_REQUEST_TIMEOUT_MS, DIAGNOSTICS_TILE,
+    OVERVIEW_FALLBACK_SPAN_DEG, USER_AGENT, SEARCH_CACHE_TTL_MS, INFO_CACHE_HIT_TTL_MS,
+    INFO_CACHE_MISS_TTL_MS, TRACK_CACHE_HIT_TTL_MS, TRACK_CACHE_EMPTY_TTL_MS,
+    CIRCUIT_BREAKER_COOLDOWN_MS, ADSB_RATE_LIMIT_COOLDOWN_MS, DEFAULT_ADSB_TIMEOUT_MS,
+    DEFAULT_DIAGNOSTICS_TIMEOUT_MS, MIN_REMAINING_BUDGET_MS,
+} = require('./config');
 
-const TILE_CACHE_TTL_MS = 12_000;
-const BBOX_CACHE_TTL_MS = 10_000;
-const STALE_GRACE_TTL_MS = 90_000;            // Serve recent flights on transient 429/timeout
-const SEARCH_CACHE_TTL_MS = 15_000;
-const INFO_CACHE_HIT_TTL_MS = 3_600_000;      // 1 hour
-const INFO_CACHE_MISS_TTL_MS = 180_000;       // 3 minutes
-const TRACK_CACHE_HIT_TTL_MS = 45_000;        // 45 seconds so recent trail points stay fresh
-const TRACK_CACHE_EMPTY_TTL_MS = 20_000;      // 20 seconds
-const CIRCUIT_BREAKER_COOLDOWN_MS = 300_000;  // 5 minutes when OpenSky blocks edge POPs
-const ADSB_RATE_LIMIT_COOLDOWN_MS = 12_000;   // 12 seconds backoff if adsb.lol returns HTTP 429
+function upstreamIssue(source, phase, error) {
+    return {
+        source,
+        phase,
+        status: Number.isInteger(error?.status) ? error.status : null,
+        reason: ['invalid_payload', 'rate_limit_cooldown'].includes(error?.code) ? error.code
+            : (error?.circuitOpen ? 'circuit_open' : error?.status ? 'http_error'
+                : error?.isTimeout ? 'timeout' : 'network_error'),
+    };
+}
 
-const DEFAULT_OPENSKY_TIMEOUT_MS = 4_000;
-const DEFAULT_ADSB_TIMEOUT_MS = 6_500;
-const DEFAULT_DETAIL_TIMEOUT_MS = 4_500;
-const DEFAULT_DIAGNOSTICS_TIMEOUT_MS = 4_500;
-const MIN_REMAINING_BUDGET_MS = 800;
+function flightPayload(data, source, issues = [], stale = false) {
+    return {
+        ...data,
+        source,
+        isSimulated: data._fallback,
+        upstreamStatus: issues.at(-1)?.status ?? null,
+        errorReason: issues.at(-1)?.reason ?? null,
+        upstreamFailures: issues,
+        _stale: stale,
+    };
+}
+
+function adsbTileUrl(base, { lat, lon, radiusNm }) {
+    return `${base}/v2/lat/${lat.toFixed(4)}/lon/${lon.toFixed(4)}/dist/${radiusNm}`;
+}
 
 class BoundedTtlCache {
     constructor(maxEntries = 250, defaultStaleGraceMs = 0) {
@@ -133,27 +147,26 @@ function buildTargetedAdsbSearchPaths(safeToken, normalizedHex) {
 }
 
 function createFlightService(options = {}) {
-    const fetchImpl = options.fetchImpl || globalThis.fetch;
-    const getCredentials = options.getCredentials || (() => ({ clientId: null, clientSecret: null }));
-    const openSkyTimeoutMs = options.openSkyTimeoutMs ?? DEFAULT_OPENSKY_TIMEOUT_MS;
-    const adsbTimeoutMs = options.adsbTimeoutMs ?? DEFAULT_ADSB_TIMEOUT_MS;
-    const detailTimeoutMs = options.detailTimeoutMs ?? DEFAULT_DETAIL_TIMEOUT_MS;
-    // Prefer adsb.lol primary on Cloudflare Workers where OpenSky blocks datacenter POPs
-    const preferAdsbPrimary = options.preferAdsbPrimary ?? options.preferParallelRace ?? false;
+    const config = { ...readConfig(), ...options };
+    const fetchImpl = options.fetchImpl || ((...args) => globalThis.fetch(...args));
+    const { getCredentials, openSkyTimeoutMs, adsbTimeoutMs, detailTimeoutMs } = config;
+    const preferAdsbPrimary = options.preferAdsbPrimary ?? options.preferParallelRace ?? config.preferAdsbPrimary;
 
     let accessToken = null;
     let tokenExpiry = 0;
     let openSkyCircuitOpenUntil = 0;
+    let openSkyCircuitError;
     let adsbCooldownUntil = 0;
 
-    const tileCache = new BoundedTtlCache(300, STALE_GRACE_TTL_MS);
-    const bboxCache = new BoundedTtlCache(150, STALE_GRACE_TTL_MS);
-    const infoCache = new BoundedTtlCache(800, STALE_GRACE_TTL_MS);
-    const trackCache = new BoundedTtlCache(500, STALE_GRACE_TTL_MS);
-    const searchCache = new BoundedTtlCache(200, STALE_GRACE_TTL_MS);
+    const tileCache = new BoundedTtlCache(300, config.staleGraceTtlMs);
+    const bboxCache = new BoundedTtlCache(150, config.staleGraceTtlMs);
+    const infoCache = new BoundedTtlCache(800, config.staleGraceTtlMs);
+    const trackCache = new BoundedTtlCache(500, config.staleGraceTtlMs);
+    const searchCache = new BoundedTtlCache(200, config.staleGraceTtlMs);
     const inflight = new Map();
 
     const coalesce = (key, fn) => {
+        if (!config.coalesceRequests) return fn();
         if (inflight.has(key)) return inflight.get(key);
         const p = Promise.resolve()
             .then(fn)
@@ -164,19 +177,15 @@ function createFlightService(options = {}) {
 
     const isOpenSkyCircuitOpen = () => Date.now() < openSkyCircuitOpenUntil;
     const isAdsbCoolingDown = () => Date.now() < adsbCooldownUntil;
-    const hasOpenSkyCredentials = () => {
-        const { clientId, clientSecret } = getCredentials() || {};
-        return Boolean(clientId && clientSecret);
+    const tripOpenSkyCircuit = (error) => {
+        openSkyCircuitOpenUntil = Date.now() + (error.retryAfterMs ?? CIRCUIT_BREAKER_COOLDOWN_MS);
+        openSkyCircuitError = Object.assign(new Error('OpenSky circuit open'), {
+            status: error.status, circuitOpen: true,
+        });
     };
 
-    const tripOpenSkyCircuit = (reason) => {
-        openSkyCircuitOpenUntil = Date.now() + CIRCUIT_BREAKER_COOLDOWN_MS;
-        console.warn(`[OpenSky Circuit] Opened for 5m due to upstream failure: ${reason}`);
-    };
-
-    const noteAdsbRateLimit = () => {
-        adsbCooldownUntil = Date.now() + ADSB_RATE_LIMIT_COOLDOWN_MS;
-        console.warn('[adsb.lol] HTTP 429 detected — backing off for 12s and serving cached tiles.');
+    const noteAdsbRateLimit = (error) => {
+        adsbCooldownUntil = Date.now() + (error?.retryAfterMs ?? ADSB_RATE_LIMIT_COOLDOWN_MS);
     };
 
     /**
@@ -185,7 +194,7 @@ function createFlightService(options = {}) {
      * preventing stalled upstream streams from hanging Worker/Express requests.
      */
     const requestWithTimeout = async (url, init = {}, timeoutMs = DEFAULT_ADSB_TIMEOUT_MS, parseJson = true) => {
-        const effectiveTimeout = Math.max(50, timeoutMs);
+        const effectiveTimeout = Math.max(MIN_REQUEST_TIMEOUT_MS, timeoutMs);
         const controller = new AbortController();
         const timer = setTimeout(() => {
             const timeoutErr = new Error('timeout');
@@ -205,12 +214,21 @@ function createFlightService(options = {}) {
             });
 
             if (!parseJson) {
+                await response.body?.cancel().catch(() => {});
                 return { ok: response.ok, status: response.status, data: null };
             }
 
             if (!response.ok) {
                 const err = new Error(`HTTP ${response.status}`);
                 err.status = response.status;
+                const retryAfter = response.headers?.get('Retry-After') ||
+                    response.headers?.get('X-Rate-Limit-Retry-After-Seconds');
+                if (retryAfter) {
+                    const seconds = Number(retryAfter);
+                    const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
+                    if (Number.isFinite(delay) && delay > 0) err.retryAfterMs = delay;
+                }
+                await response.body?.cancel().catch(() => {});
                 throw err;
             }
 
@@ -234,8 +252,8 @@ function createFlightService(options = {}) {
         return data;
     };
 
-    const getOpenSkyToken = async (budgetMs = openSkyTimeoutMs) => {
-        if (accessToken && Date.now() < tokenExpiry - 60_000) {
+    const getOpenSkyToken = async (budgetMs = openSkyTimeoutMs, issues = []) => {
+        if (accessToken && Date.now() < tokenExpiry) {
             return accessToken;
         }
         if (isOpenSkyCircuitOpen()) return null;
@@ -243,8 +261,8 @@ function createFlightService(options = {}) {
         const { clientId, clientSecret } = getCredentials() || {};
         if (!clientId || !clientSecret) return null;
 
-        return coalesce('opensky:token', async () => {
-            if (accessToken && Date.now() < tokenExpiry - 60_000) return accessToken;
+        const result = await coalesce('opensky:token', async () => {
+            if (accessToken && Date.now() < tokenExpiry) return { token: accessToken };
             try {
                 const params = new URLSearchParams({
                     grant_type: 'client_credentials',
@@ -252,7 +270,7 @@ function createFlightService(options = {}) {
                     client_secret: clientSecret,
                 });
                 const data = await fetchJsonWithTimeout(
-                    openskyApi.OPENSKY_AUTH_URL,
+                    config.openSkyAuthUrl,
                     {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -261,43 +279,44 @@ function createFlightService(options = {}) {
                     budgetMs
                 );
 
-                accessToken = data?.access_token || null;
-                const expiresIn = Number(data?.expires_in) || 1800;
-                tokenExpiry = Date.now() + expiresIn * 1000;
-                return accessToken;
+                if (typeof data?.access_token !== 'string' || !data.access_token.trim()) {
+                    throw Object.assign(new Error('Invalid OAuth token response'), { code: 'invalid_payload' });
+                }
+                accessToken = data.access_token;
+                const expiresIn = Number(data.expires_in);
+                const lifetime = (expiresIn > 0 && Number.isFinite(expiresIn)
+                    ? expiresIn : TOKEN_DEFAULT_LIFETIME_SECONDS) * 1000;
+                tokenExpiry = Date.now() + lifetime - Math.min(config.tokenRefreshBufferMs, lifetime / 2);
+                return { token: accessToken };
             } catch (err) {
                 accessToken = null;
                 tokenExpiry = 0;
-                if (!err?.status || err.status >= 500) {
-                    tripOpenSkyCircuit(err?.message || 'auth_timeout');
-                }
-                return null;
+                return { failure: upstreamIssue('opensky', 'oauth', err) };
             }
         });
+        if (result.failure) issues.push(result.failure);
+        return result.token ?? null;
     };
 
-    const getAuthHeaders = async (budgetMs = openSkyTimeoutMs) => {
-        const token = await getOpenSkyToken(budgetMs);
+    const getAuthHeaders = async (budgetMs = openSkyTimeoutMs, issues) => {
+        const token = await getOpenSkyToken(budgetMs, issues);
         return token ? { Authorization: `Bearer ${token}` } : {};
     };
 
-    const fetchOpenSkyJson = async (url, headers = {}, timeoutMs = openSkyTimeoutMs) => {
-        if (isOpenSkyCircuitOpen()) {
-            const err = new Error('OpenSky circuit open');
-            err.circuitOpen = true;
-            throw err;
-        }
+    const fetchOpenSkyJson = async (url, headers = {}, timeoutMs = openSkyTimeoutMs, issues = []) => {
+        if (isOpenSkyCircuitOpen()) throw openSkyCircuitError;
 
         const deadlineAt = Date.now() + timeoutMs;
         try {
             return await fetchJsonWithTimeout(url, { headers }, timeoutMs);
         } catch (err) {
-            if (err?.status === 401 && accessToken) {
+            if (err?.status === 401 && headers.Authorization === `Bearer ${accessToken}` && accessToken) {
+                issues.push(upstreamIssue('opensky', 'states', err));
                 accessToken = null;
                 tokenExpiry = 0;
                 const remainingMs = deadlineAt - Date.now();
                 if (remainingMs > MIN_REMAINING_BUDGET_MS) {
-                    const refreshed = await getOpenSkyToken(remainingMs);
+                    const refreshed = await getOpenSkyToken(remainingMs, issues);
                     const retryBudget = deadlineAt - Date.now();
                     if (refreshed && retryBudget > MIN_REMAINING_BUDGET_MS) {
                         return await fetchJsonWithTimeout(
@@ -308,8 +327,8 @@ function createFlightService(options = {}) {
                     }
                 }
             }
-            if (!err?.status || err.status >= 502) {
-                tripOpenSkyCircuit(err?.message || 'network_timeout');
+            if (!err?.status || err.status === 429 || err.status >= 502) {
+                tripOpenSkyCircuit(err);
             }
             throw err;
         }
@@ -319,6 +338,7 @@ function createFlightService(options = {}) {
         getAuthHeaders: () => getAuthHeaders(openSkyTimeoutMs),
         fetchJson: fetchOpenSkyJson,
         timeoutMs: openSkyTimeoutMs,
+        baseUrl: config.openSkyBase,
     };
 
     /**
@@ -329,171 +349,134 @@ function createFlightService(options = {}) {
         const cached = tileCache.get(tile.key);
         if (cached) return cached;
 
-        if (isAdsbCoolingDown()) {
-            const stale = tileCache.getStale(tile.key);
-            if (stale) return stale;
-        }
-
         return coalesce(`tile:${tile.key}`, async () => {
-            const url = `${ADSB_LOL_BASE}/v2/lat/${tile.lat.toFixed(4)}/lon/${tile.lon.toFixed(4)}/dist/${tile.radiusNm}`;
             try {
-                const payload = await fetchJsonWithTimeout(url, {}, adsbTimeoutMs);
-                const ac = Array.isArray(payload?.ac) ? payload.ac : [];
-                tileCache.set(tile.key, ac, TILE_CACHE_TTL_MS);
-                return ac;
-            } catch (err) {
-                if (err?.status === 429) {
-                    noteAdsbRateLimit();
+                if (isAdsbCoolingDown()) {
+                    throw Object.assign(new Error('ADS-B cooldown'), { status: 429, code: 'rate_limit_cooldown' });
                 }
+                const payload = await fetchJsonWithTimeout(adsbTileUrl(config.adsbBase, tile), {}, adsbTimeoutMs);
+                if (!Array.isArray(payload?.ac)) {
+                    throw Object.assign(new Error('Invalid ADS-B payload'), { code: 'invalid_payload' });
+                }
+                const snapshot = {
+                    aircraft: payload.ac,
+                    timestamp: Number.isFinite(payload.now) ? Math.floor(payload.now / 1000) : Math.floor(Date.now() / 1000),
+                };
+                tileCache.set(tile.key, snapshot, config.tileCacheTtlMs);
+                return snapshot;
+            } catch (error) {
+                if (error?.status === 429 && !error.code) noteAdsbRateLimit(error);
                 const stale = tileCache.getStale(tile.key);
-                if (stale) return stale;
-                throw err;
+                if (stale) return { ...stale, stale: true, error };
+                throw error;
             }
         });
     };
 
-    /**
-     * Fetch 1–2 quantized adsb.lol tiles covering ANY bounding box size.
-     */
-    const fetchFlightsFromAdsbTiled = async (bbox) => {
+    const fetchFlightsFromAdsbTiled = async (bbox, issues) => {
         const { minLat, maxLat, minLon, maxLon } = bbox;
         const plan = flightUtils.computeAdsbQueryTiles(minLat, maxLat, minLon, maxLon);
-
-        const settled = await Promise.allSettled(plan.tiles.map((tile) => fetchAdsbTile(tile)));
-        const combinedAircraft = [];
-        let succeededTiles = 0;
-
+        const settled = await Promise.allSettled(plan.tiles.map(fetchAdsbTile));
+        const tiles = [];
         for (const result of settled) {
-            if (result.status === 'fulfilled' && Array.isArray(result.value)) {
-                succeededTiles++;
-                for (const ac of result.value) {
-                    combinedAircraft.push(ac);
-                }
+            if (result.status === 'fulfilled') {
+                tiles.push(result.value);
+                if (result.value.error) issues.push(upstreamIssue('adsb.lol', 'states', result.value.error));
+            } else {
+                issues.push(upstreamIssue('adsb.lol', 'states', result.reason));
             }
         }
+        if (!tiles.length) return null;
 
-        if (succeededTiles === 0) {
-            throw new Error('All adsb.lol tile queries failed');
-        }
-
-        return flightUtils.buildAdsbLolResponse(
-            combinedAircraft,
-            minLat,
-            maxLat,
-            minLon,
-            maxLon,
-            {
-                coverageMode: plan.mode,
-                tilesQueried: plan.tiles.length,
-                tilesSucceeded: succeededTiles,
-                authUsed: !!accessToken,
-            }
+        const data = flightUtils.buildAdsbLolResponse(
+            tiles.flatMap((tile) => tile.aircraft), minLat, maxLat, minLon, maxLon,
+            { coverageMode: plan.mode }
         );
+        data._meta.sourceTimestamp = Math.min(...tiles.map((tile) => tile.timestamp));
+        data._meta.tilesQueried = plan.tiles.length;
+        data._meta.tilesSucceeded = tiles.filter((tile) => !tile.stale).length;
+        return flightPayload(data, 'adsb.lol', issues, tiles.some((tile) => tile.stale));
     };
 
-    /**
-     * Fetch bbox flights from OpenSky within a single combined deadline budget
-     * so OAuth token + state vector calls never compound timeouts.
-     */
-    const fetchFlightsFromOpenSky = async (bbox) => {
+    const fetchFlightsFromOpenSky = async (bbox, issues) => {
         const { minLat, maxLat, minLon, maxLon, isOverview } = bbox;
-        if (isOverview || isOpenSkyCircuitOpen()) {
-            throw new Error('OpenSky skipped for wide overview or open circuit');
-        }
+        // Sample one bounded corridor on wide views to keep response size within the Worker budget.
+        const plan = isOverview ? flightUtils.computeAdsbQueryTiles(minLat, maxLat, minLon, maxLon) : null;
+        const tile = plan?.tiles.find(({ lat, lon }) => lat >= minLat && lat <= maxLat &&
+            lon >= minLon && lon <= maxLon);
+        const lat = tile?.lat ?? (minLat + maxLat) / 2;
+        const lon = tile?.lon ?? (minLon + maxLon) / 2;
+        const span = OVERVIEW_FALLBACK_SPAN_DEG;
+        const bounds = isOverview
+            ? [Math.max(minLat, lat - span), Math.max(minLon, lon - span),
+                Math.min(maxLat, lat + span), Math.min(maxLon, lon + span)]
+            : [minLat, minLon, maxLat, maxLon];
 
         const deadlineAt = Date.now() + openSkyTimeoutMs;
-        const headers = await getAuthHeaders(openSkyTimeoutMs);
-        const remainingMs = deadlineAt - Date.now();
-        if (remainingMs < MIN_REMAINING_BUDGET_MS) {
-            tripOpenSkyCircuit('token_budget_exhausted');
-            throw new Error('OpenSky budget exhausted');
+        const headers = await getAuthHeaders(openSkyTimeoutMs - MIN_REMAINING_BUDGET_MS, issues);
+        if (deadlineAt <= Date.now()) {
+            throw Object.assign(new Error('OpenSky budget exhausted'), { isTimeout: true });
         }
-
-        const url = openskyApi.buildStatesBboxUrl(minLat, minLon, maxLat, maxLon);
-        const rawData = await fetchOpenSkyJson(url, headers, remainingMs);
-        const rawStates = rawData?.states ?? [];
+        const rawData = await fetchOpenSkyJson(
+            openskyApi.buildStatesBboxUrl(...bounds, config.openSkyBase), headers,
+            deadlineAt - Date.now(), issues
+        );
+        if (!(rawData?.states === null || Array.isArray(rawData?.states))) {
+            throw Object.assign(new Error('Invalid OpenSky states payload'), { code: 'invalid_payload' });
+        }
         const now = Math.floor(Date.now() / 1000);
-        const { flights: validFlights } = flightUtils.processFlightStates(rawStates, now);
-        const flights = flightUtils.dedupeAndLimitFlights(validFlights);
-
-        return {
-            flights,
+        const { flights } = flightUtils.processFlightStates(rawData.states ?? [], now);
+        return flightPayload({
+            flights: flightUtils.dedupeAndLimitFlights(flights),
             _fallback: false,
             _message: null,
             _meta: {
-                coverageMode: 'local',
-                sourceTimestamp: rawData?.time ?? now,
+                coverageMode: isOverview ? 'overview' : 'local',
+                sourceTimestamp: rawData.time ?? now,
+                authUsed: Boolean(headers.Authorization),
             },
             timestamp: Date.now(),
-        };
+        }, 'opensky', issues);
     };
 
-    /**
-     * Main /api/flights handler logic.
-     */
     const getFlights = async (queryParams) => {
         const parsed = flightUtils.parseAndNormalizeBbox(queryParams);
-        if (parsed.error) {
-            return { status: parsed.status, body: { message: parsed.error } };
-        }
+        if (parsed.error) return { status: parsed.status, body: { message: parsed.error } };
 
         const { bbox } = parsed;
-        const qKey = [
-            Math.round(bbox.minLat * 2) / 2,
-            Math.round(bbox.minLon * 2) / 2,
-            Math.round(bbox.maxLat * 2) / 2,
-            Math.round(bbox.maxLon * 2) / 2,
-        ].join(':');
-
+        const qKey = [bbox.minLat, bbox.minLon, bbox.maxLat, bbox.maxLon].join(':');
         const cachedResponse = bboxCache.get(qKey);
-        if (cachedResponse) {
-            return { status: 200, body: cachedResponse, cacheHit: true };
-        }
+        if (cachedResponse) return { status: 200, body: cachedResponse, cacheHit: true };
 
         return coalesce(`bbox:${qKey}`, async () => {
-            try {
-                let data;
-                if (bbox.isOverview || preferAdsbPrimary || isOpenSkyCircuitOpen()) {
-                    // Wide view, Cloudflare Worker edge, or open OpenSky circuit -> query adsb.lol directly (1–2 tiles)
-                    try {
-                        data = await fetchFlightsFromAdsbTiled(bbox);
-                    } catch (adsbErr) {
-                        const staleBbox = bboxCache.getStale(qKey);
-                        if (staleBbox) {
-                            return { status: 200, body: { ...staleBbox, _stale: true }, cacheHit: true };
-                        }
-                        if (!bbox.isOverview && hasOpenSkyCredentials() && !isOpenSkyCircuitOpen()) {
-                            data = await fetchFlightsFromOpenSky(bbox);
-                        } else {
-                            throw adsbErr;
-                        }
+            const issues = [];
+            let staleTiles;
+            const adsb = ['adsb.lol', fetchFlightsFromAdsbTiled];
+            const openSky = ['opensky', fetchFlightsFromOpenSky];
+            const providers = bbox.isOverview || preferAdsbPrimary ? [adsb, openSky] : [openSky, adsb];
+            for (const [source, load] of providers) {
+                try {
+                    const data = await load(bbox, issues);
+                    if (!data) continue;
+                    if (data._stale && data._meta.tilesSucceeded === 0) {
+                        staleTiles = data;
+                        continue;
                     }
-                } else {
-                    // Local Express server: try OpenSky within strict budget, then fall back to adsb.lol
-                    try {
-                        data = await fetchFlightsFromOpenSky(bbox);
-                    } catch (_openSkyErr) {
-                        data = await fetchFlightsFromAdsbTiled(bbox);
-                    }
+                    if (!data._stale) bboxCache.set(qKey, data, config.bboxCacheTtlMs);
+                    return { status: 200, body: data, cacheHit: false };
+                } catch (error) {
+                    issues.push(upstreamIssue(source, 'states', error));
                 }
-
-                bboxCache.set(qKey, data, BBOX_CACHE_TTL_MS);
-                return { status: 200, body: data, cacheHit: false };
-            } catch (err) {
-                const staleBbox = bboxCache.getStale(qKey);
-                if (staleBbox) {
-                    return { status: 200, body: { ...staleBbox, _stale: true }, cacheHit: true };
-                }
-
-                console.error('[/api/flights] Live sources failed, using fallback:', err?.message || err);
-                const fallback = flightUtils.generateFallbackFlights(
-                    bbox.minLat,
-                    bbox.maxLat,
-                    bbox.minLon,
-                    bbox.maxLon
-                );
-                return { status: 200, body: fallback, cacheHit: false };
             }
+
+            const stale = bboxCache.getStale(qKey);
+            if (stale) {
+                return { status: 200, body: flightPayload(stale, stale.source, issues, true), cacheHit: true };
+            }
+            if (staleTiles) return { status: 200, body: staleTiles, cacheHit: true };
+            console.warn(JSON.stringify({ event: 'flight_sources_unavailable', upstreamFailures: issues }));
+            const fallback = flightUtils.generateFallbackFlights(bbox.minLat, bbox.maxLat, bbox.minLon, bbox.maxLon);
+            return { status: 200, body: flightPayload(fallback, 'simulation', issues), cacheHit: false };
         });
     };
 
@@ -517,10 +500,10 @@ function createFlightService(options = {}) {
 
             const adsbHexPromise = isAdsbCoolingDown()
                 ? Promise.resolve(null)
-                : fetchJsonWithTimeout(`${ADSB_LOL_BASE}/v2/hex/${icao}`, {}, detailTimeoutMs)
+                : fetchJsonWithTimeout(`${config.adsbBase}/v2/hex/${icao}`, {}, detailTimeoutMs)
                     .then((d) => (Array.isArray(d?.ac) && d.ac.length > 0 ? d.ac[0] : null))
                     .catch((err) => {
-                        if (err?.status === 429) noteAdsbRateLimit();
+                        if (err?.status === 429) noteAdsbRateLimit(err);
                         return null;
                     });
 
@@ -567,8 +550,8 @@ function createFlightService(options = {}) {
         return coalesce(`track:${icao}`, async () => {
             const suffix = icao.slice(-2);
             const [fullTrace, recentTrace] = await Promise.all([
-                fetchJsonWithTimeout(`${ADSB_TRACE_BASE}/${suffix}/trace_full_${icao}.json`, {}, detailTimeoutMs).catch(() => null),
-                fetchJsonWithTimeout(`${ADSB_TRACE_BASE}/${suffix}/trace_recent_${icao}.json`, {}, detailTimeoutMs).catch(() => null),
+                fetchJsonWithTimeout(`${config.adsbTraceBase}/${suffix}/trace_full_${icao}.json`, {}, detailTimeoutMs).catch(() => null),
+                fetchJsonWithTimeout(`${config.adsbTraceBase}/${suffix}/trace_recent_${icao}.json`, {}, detailTimeoutMs).catch(() => null),
             ]);
 
             let track = flightUtils.parseAdsbTraceToTrack(icao, fullTrace, recentTrace);
@@ -616,8 +599,8 @@ function createFlightService(options = {}) {
                 const paths = buildTargetedAdsbSearchPaths(safeToken, normalizedHex);
                 const responses = await Promise.all(
                     paths.map((p) =>
-                        fetchJsonWithTimeout(`${ADSB_LOL_BASE}${p}`, {}, detailTimeoutMs).catch((err) => {
-                            if (err?.status === 429) noteAdsbRateLimit();
+                        fetchJsonWithTimeout(`${config.adsbBase}${p}`, {}, detailTimeoutMs).catch((err) => {
+                            if (err?.status === 429) noteAdsbRateLimit(err);
                             return null;
                         })
                     )
@@ -649,7 +632,7 @@ function createFlightService(options = {}) {
                     cachedTiles = tileCache.values({ includeStale: true });
                 }
 
-                for (const acList of cachedTiles) {
+                for (const { aircraft: acList } of cachedTiles) {
                     if (!Array.isArray(acList)) continue;
                     for (const ac of acList) {
                         const call = (ac.flight || '').trim().toUpperCase();
@@ -670,7 +653,7 @@ function createFlightService(options = {}) {
                 try {
                     const headers = await getAuthHeaders(openSkyTimeoutMs);
                     const osData = await fetchOpenSkyJson(
-                        openskyApi.buildStatesIcaoUrl(normalizedHex),
+                        openskyApi.buildStatesIcaoUrl(normalizedHex, config.openSkyBase),
                         headers,
                         openSkyTimeoutMs
                     );
@@ -699,15 +682,22 @@ function createFlightService(options = {}) {
      */
     const getDiagnostics = async () => {
         const started = Date.now();
-        let upstreamReachable = false;
+        let upstreamStatus = null;
+        let errorReason = null;
         try {
-            const res = await requestWithTimeout(`${ADSB_LOL_BASE}/v2/lat/51/lon/10/dist/25`, {}, DEFAULT_DIAGNOSTICS_TIMEOUT_MS, false);
-            upstreamReachable = Boolean(res.ok);
-        } catch (_) {
-            upstreamReachable = false;
+            const result = await requestWithTimeout(
+                adsbTileUrl(config.adsbBase, DIAGNOSTICS_TILE), {}, DEFAULT_DIAGNOSTICS_TIMEOUT_MS, false
+            );
+            upstreamStatus = result.status;
+            if (!result.ok) errorReason = 'http_error';
+        } catch (error) {
+            errorReason = upstreamIssue('adsb.lol', 'diagnostics', error).reason;
         }
         return {
-            status: upstreamReachable ? 'ok' : 'degraded',
+            status: errorReason ? 'degraded' : 'ok',
+            source: 'adsb.lol',
+            upstreamStatus,
+            errorReason,
             latencyMs: Date.now() - started,
             timestamp: Date.now(),
         };

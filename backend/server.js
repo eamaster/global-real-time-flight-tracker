@@ -1,82 +1,36 @@
-const path = require('path');
+const path = require('node:path');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const express = require('express');
-const cors = require('cors');
+const { readConfig } = require('./lib/config');
+const { handleApiRequest } = require('./lib/httpApi');
 const { createFlightService } = require('./lib/flightService');
 
-const app = express();
-const PORT = parseInt(process.env.PORT, 10) || 3001;
+const config = readConfig(process.env);
+const flightService = createFlightService(config);
 
-app.use(cors());
-app.use(express.json());
-
-const flightService = createFlightService({
-    getCredentials: () => ({
-        clientId: process.env.OPENSKY_CLIENT_ID || null,
-        clientSecret: process.env.OPENSKY_CLIENT_SECRET || null,
-    }),
-    openSkyTimeoutMs: 4_500,
-    adsbTimeoutMs: 6_500,
-    detailTimeoutMs: 4_500,
-    preferAdsbPrimary: false,
-});
-
-// Health check
-app.get('/', (_req, res) => {
-    res.json({
-        status: 'ok',
-        service: 'Global Real-Time Flight Tracker API',
+function createApp(service = flightService) {
+    const app = express();
+    app.disable('x-powered-by');
+    app.use(async (req, res, next) => {
+        try {
+            const url = new URL('http://localhost');
+            const queryAt = req.originalUrl.indexOf('?');
+            url.pathname = req.path;
+            if (queryAt !== -1) url.search = req.originalUrl.slice(queryAt);
+            const response = await handleApiRequest(new Request(url, { method: req.method }), service);
+            res.status(response.status).set(Object.fromEntries(response.headers));
+            res.send(await response.text());
+        } catch (error) {
+            next(error);
+        }
     });
-});
-
-app.get('/api/diagnostics', async (_req, res) => {
-    const results = await flightService.getDiagnostics();
-    res.json(results);
-});
-
-app.get('/api/flights', async (req, res) => {
-    const { status, body } = await flightService.getFlights(req.query);
-    if (status === 200) {
-        res.set('Cache-Control', 'public, max-age=8, stale-while-revalidate=12');
-    }
-    return res.status(status).json(body);
-});
-
-app.get('/api/search', async (req, res) => {
-    const q = req.query.q || req.query.query || '';
-    const { status, body } = await flightService.searchFlights(q);
-    if (status === 200) {
-        res.set('Cache-Control', 'public, max-age=10');
-    }
-    return res.status(status).json(body);
-});
-
-app.get('/api/flight-track', async (req, res) => {
-    const { status, body } = await flightService.getFlightTrack(req.query.icao24);
-    if (status === 200) {
-        res.set('Cache-Control', 'public, max-age=120');
-    }
-    return res.status(status).json(body);
-});
-
-app.get('/api/flight-info', async (req, res) => {
-    const { status, body } = await flightService.getFlightInfo(req.query.icao24);
-    if (status === 200) {
-        res.set('Cache-Control', 'public, max-age=600');
-    }
-    return res.status(status).json(body);
-});
-
-app.use((_req, res) => {
-    res.status(404).json({ message: 'Not Found' });
-});
-
-if (require.main === module) {
-    app.listen(PORT, async () => {
-        console.log(`[Server] Flight Tracker backend running on http://localhost:${PORT}`);
-        await flightService.getOpenSkyToken();
-    });
+    return app;
 }
 
-module.exports = { app, flightService };
+const app = createApp();
+if (require.main === module) {
+    app.listen(config.port, () => console.log(`[Server] Flight Tracker backend on port ${config.port}`));
+}
+
+module.exports = { app, createApp, flightService };

@@ -1,3 +1,5 @@
+import { OVERVIEW_BBOX_THRESHOLD_DEG } from '../config/appConfig.js';
+
 /**
  * Flight kinematics, spherical dead-reckoning, trail management, and telemetry formatters.
  */
@@ -429,4 +431,32 @@ export function getPositionSourceLabel(source) {
         4: 'Mode-S',
     };
     return sources[source] || 'ADS-B';
+}
+
+export function normalizeFlightTelemetry(flight) {
+    const icao24 = normalizeIcao24(flight?.icao24);
+    if (!icao24 || !Number.isFinite(flight.latitude) || !Number.isFinite(flight.longitude) ||
+        Math.abs(flight.latitude) > 90 || Math.abs(flight.longitude) > 180) return null;
+    return { ...flight, icao24 };
+}
+
+export function readFlightSnapshot(data, bounds) {
+    if (!Array.isArray(data?.flights)) throw new Error('Invalid flight response');
+    const isSimulated = data.isSimulated ?? Boolean(data._fallback);
+    const { lat_min, lat_max, lon_min, lon_max } = bounds;
+    const overview = Math.max(Math.abs(lat_max - lat_min), Math.abs(lon_max - lon_min))
+        > OVERVIEW_BBOX_THRESHOLD_DEG;
+    let warning = null;
+    if (isSimulated) {
+        warning = data._message || 'Live ADS-B feeds temporarily unreachable. Showing simulated flights.';
+    } else if (data._stale) {
+        warning = 'Live ADS-B feeds are degraded. Showing recently received aircraft positions.';
+    }
+    return {
+        flights: data.flights.map(normalizeFlightTelemetry).filter(Boolean),
+        coverageMode: data._meta?.coverageMode || (overview ? 'overview' : 'local'),
+        sourceTimestampSec: data._meta?.sourceTimestamp ?? Math.floor(Date.now() / 1000),
+        isSimulated,
+        warning,
+    };
 }

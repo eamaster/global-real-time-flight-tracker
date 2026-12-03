@@ -12,7 +12,8 @@ import {
     API_URL,
     FALLBACK_API_URL,
     MAPBOX_TOKEN,
-    OVERVIEW_BBOX_THRESHOLD_DEG,
+    FLIGHTS_PATH,
+    SEARCH_PATH,
     FETCH_INTERVAL_MS,
     SAME_BBOX_FRESH_MS,
     FLIGHTS_REQUEST_TIMEOUT_MS,
@@ -21,7 +22,7 @@ import {
     RETRY_BASE_DELAY_MS,
     TRANSIENT_TOAST_DURATION_MS,
 } from './config/appConfig';
-import { quantizeBounds, normalizeIcao24 } from './utils/trackUtils';
+import { quantizeBounds, normalizeIcao24, normalizeFlightTelemetry, readFlightSnapshot } from './utils/trackUtils';
 import {
     fetchApiWithFailover,
     isTimeoutError,
@@ -132,7 +133,7 @@ const App = () => {
         setIsRefreshing(true);
         setStatus((prev) => (prev === STATUS.IDLE ? STATUS.LOADING : prev));
 
-        const path = `/api/flights?lat_min=${qBounds.lat_min}&lon_min=${qBounds.lon_min}&lat_max=${qBounds.lat_max}&lon_max=${qBounds.lon_max}`;
+        const path = `${FLIGHTS_PATH}?lat_min=${qBounds.lat_min}&lon_min=${qBounds.lon_min}&lat_max=${qBounds.lat_max}&lon_max=${qBounds.lon_max}`;
 
         let retryScheduled = false;
 
@@ -147,32 +148,19 @@ const App = () => {
 
             if (controller.signal.aborted) return;
 
-            const incoming = Array.isArray(data?.flights) ? data.flights : [];
-            const sanitized = incoming.filter(
-                (f) => f && f.icao24 && Number.isFinite(f.latitude) && Number.isFinite(f.longitude)
-            );
-
-            const width = Math.abs(qBounds.lon_max - qBounds.lon_min);
-            const height = Math.abs(qBounds.lat_max - qBounds.lat_min);
-            const mode = data?._meta?.coverageMode ||
-                ((width > OVERVIEW_BBOX_THRESHOLD_DEG || height > OVERVIEW_BBOX_THRESHOLD_DEG) ? 'overview' : 'local');
-
-            setFlights(sanitized);
-            setCoverageMode(mode);
-            setSourceTimestampSec(data?._meta?.sourceTimestamp ?? Math.floor(Date.now() / 1000));
+            const snapshot = readFlightSnapshot(data, qBounds);
+            setFlights(snapshot.flights);
+            setCoverageMode(snapshot.coverageMode);
+            setSourceTimestampSec(snapshot.sourceTimestampSec);
             setLastFetch(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
             lastFetchedBboxKeyRef.current = qKey;
             lastFetchEpochRef.current = Date.now();
             retryCountRef.current = 0;
 
-            setStatus(sanitized.length === 0 ? STATUS.EMPTY : STATUS.SUCCESS);
+            setStatus(snapshot.flights.length === 0 ? STATUS.EMPTY : STATUS.SUCCESS);
 
-            if (data?._fallback) {
-                setBanner({
-                    type: 'warning',
-                    text: data._message || 'Live ADS-B feed temporarily unavailable — showing simulated flights.',
-                    canRetry: true,
-                });
+            if (snapshot.warning) {
+                setBanner({ type: 'warning', text: snapshot.warning, canRetry: true });
             } else {
                 setBanner((prev) => (prev?.canRetry ? null : prev));
             }
@@ -314,7 +302,7 @@ const App = () => {
 
         setIsSearchingGlobal(true);
         try {
-            const payload = await fetchApiWithFailover(`/api/search?q=${encodeURIComponent(q)}`, {
+            const payload = await fetchApiWithFailover(`${SEARCH_PATH}?q=${encodeURIComponent(q)}`, {
                 baseUrl: activeApiUrlRef.current,
                 fallbackBaseUrl: FALLBACK_API_URL,
                 timeoutMs: SEARCH_REQUEST_TIMEOUT_MS,
@@ -322,8 +310,9 @@ const App = () => {
                 onFailover: handleApiFailover,
             });
 
-            const found = Array.isArray(payload?.flights) && payload.flights.length > 0
-                ? payload.flights[0]
+            if (searchController.signal.aborted) return;
+            const found = Array.isArray(payload?.flights)
+                ? payload.flights.map(normalizeFlightTelemetry).find(Boolean)
                 : null;
 
             if (found) {

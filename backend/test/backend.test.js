@@ -56,20 +56,19 @@ test('flightUtils.parseAndNormalizeBbox supports local, regional, and world zoom
     assert.equal(world.bbox.isOverview, true);
 });
 
-test('flightUtils.computeAdsbQueryTiles caps query radii to keep Worker CPU <10ms across all zoom levels', () => {
+test('flightUtils.computeAdsbQueryTiles caps provider radius at 250 nautical miles across all zoom levels', () => {
     const localPlan = flightUtils.computeAdsbQueryTiles(50, 52, 8, 11);
     assert.equal(localPlan.mode, 'local');
     assert.equal(localPlan.tiles.length, 1);
     assert.ok(localPlan.tiles[0].radiusNm <= flightUtils.ADSB_LOL_MAX_RADIUS_NM);
 
-    // Medium regional view (Central Europe) uses 1 compact <=650nm query
+    // Regional views use two bounded samples.
     const mediumRegionalPlan = flightUtils.computeAdsbQueryTiles(46, 54, 4, 16);
     assert.equal(mediumRegionalPlan.mode, 'regional');
-    assert.equal(mediumRegionalPlan.tiles.length, 1);
-    assert.ok(mediumRegionalPlan.tiles[0].radiusNm > flightUtils.ADSB_LOL_MAX_RADIUS_NM);
-    assert.ok(mediumRegionalPlan.tiles[0].radiusNm <= flightUtils.ADSB_LOL_MAX_DIST_NM);
+    assert.equal(mediumRegionalPlan.tiles.length, 2);
+    assert.ok(mediumRegionalPlan.tiles.every((tile) => tile.radiusNm <= 250));
 
-    // Full continental Europe uses 2 compact 550nm circles instead of a multi-MB 2500nm payload
+    // Continental Europe retains the same provider radius cap.
     const continentalPlan = flightUtils.computeAdsbQueryTiles(38, 60, -8, 28);
     assert.equal(continentalPlan.mode, 'regional');
     assert.equal(continentalPlan.tiles.length, 2);
@@ -78,6 +77,7 @@ test('flightUtils.computeAdsbQueryTiles caps query radii to keep Worker CPU <10m
     const worldPlan = flightUtils.computeAdsbQueryTiles(-60, 75, -180, 180);
     assert.equal(worldPlan.mode, 'overview');
     assert.ok(worldPlan.tiles.length >= 1 && worldPlan.tiles.length <= flightUtils.MAX_ADSB_TILES);
+    assert.ok(worldPlan.tiles.every((tile) => tile.radiusNm <= 250));
 });
 
 test('flightUtils.adsbLolToFlightObject enriches country, aircraft model, registration, and telemetry', () => {
@@ -183,20 +183,20 @@ test('flightService caches tiles, coalesces requests, trips OpenSky circuit on f
 
     const first = await service.getFlights({ lat_min: '50', lon_min: '8', lat_max: '52', lon_max: '11' });
     assert.equal(first.status, 200);
-    assert.equal(first.body._source, undefined);
-    assert.equal(first.body._meta.authUsed, undefined);
+    assert.equal(first.body.source, 'adsb.lol');
+    assert.deepEqual(first.body.upstreamFailures.map(({ phase }) => phase), ['oauth', 'states']);
     assert.equal(first.body.flights.length, 1);
     assert.equal(first.body.flights[0].origin_country, 'United States');
     assert.equal(service.isOpenSkyCircuitOpen(), true);
     assert.equal(adsbCalls, 1);
-    assert.equal(openSkyCalls, 1);
+    assert.equal(openSkyCalls, 2);
 
     // Second request hits cache without additional upstream subrequests
     const second = await service.getFlights({ lat_min: '50', lon_min: '8', lat_max: '52', lon_max: '11' });
     assert.equal(second.status, 200);
     assert.equal(second.cacheHit, true);
     assert.equal(adsbCalls, 1);
-    assert.equal(openSkyCalls, 1);
+    assert.equal(openSkyCalls, 2);
 
     // Global search finds flight by callsign
     const searchRes = await service.searchFlights('ncr8879');
@@ -256,7 +256,7 @@ test('parseAdsbTraceToTrack & service.getFlightTrack extract active leg takeoff-
     assert.equal(res.body.callsign, 'THY7RN');
 });
 
-test('flightService aborts stalled JSON body streams within timeout budget and serves stale cache on 429', async () => {
+test('flightService aborts stalled JSON body streams within timeout budget and bounds cumulative provider latency', async () => {
     const { BoundedTtlCache } = require('../lib/flightService');
     const cache = new BoundedTtlCache(10, 5_000);
     cache.set('k1', { ok: true }, -10, 5_000); // Fresh window expired, stale window still valid
@@ -275,6 +275,7 @@ test('flightService aborts stalled JSON body streams within timeout budget and s
     const service = createFlightService({
         fetchImpl: stalledBodyFetch,
         adsbTimeoutMs: 850,
+        openSkyTimeoutMs: 850,
         preferAdsbPrimary: true,
     });
 
@@ -287,3 +288,176 @@ test('flightService aborts stalled JSON body streams within timeout budget and s
     assert.ok(elapsed < 2_500, `Expected stalled body stream to abort quickly, took ${elapsed}ms`);
 });
 
+
+const regressionBbox = { lat_min: '50', lon_min: '8', lat_max: '52', lon_max: '11' };
+const regressionPath = `/api/flights?${new URLSearchParams(regressionBbox)}`;
+
+const regressionTime = Math.floor(Date.now() / 1000);
+
+function openSkySnapshot() {
+    const now = regressionTime;
+    return Response.json({
+        time: now,
+        states: [['AABBEE', 'TEST123 ', 'United States', now, now, 9, 51, 10_000,
+            false, 220, 275, 0, null, 10_100, null, false, 0]],
+    });
+}
+
+test('OAuth client credentials are URL encoded, reused concurrently, and refreshed before expiry', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    let exchanges = 0;
+    const service = createFlightService({
+        getCredentials: () => ({ clientId: 'test+id', clientSecret: 'test&secret' }),
+        fetchImpl: async (_url, init) => {
+            assert.equal(init.method, 'POST');
+            assert.equal(init.headers['Content-Type'], 'application/x-www-form-urlencoded');
+            assert.equal(init.body.get('grant_type'), 'client_credentials');
+            assert.equal(init.body.get('client_id'), 'test+id');
+            assert.equal(init.body.get('client_secret'), 'test&secret');
+            return Response.json({ access_token: `token-${++exchanges}`, expires_in: 120 });
+        },
+    });
+
+    assert.deepEqual(await Promise.all([service.getOpenSkyToken(), service.getOpenSkyToken()]), ['token-1', 'token-1']);
+    t.mock.timers.tick(59_999);
+    assert.equal(await service.getOpenSkyToken(), 'token-1');
+    t.mock.timers.tick(1);
+    assert.equal(await service.getOpenSkyToken(), 'token-2');
+});
+
+test('OAuth HTTP failure is reported without credentials and anonymous OpenSky can recover', async () => {
+    const service = createFlightService({
+        getCredentials: () => ({ clientId: 'regression-id', clientSecret: 'regression-secret' }),
+        fetchImpl: async (_url, init) => {
+            if (init.method === 'POST') return new Response('regression-secret', { status: 401 });
+            assert.equal(init.headers.Authorization, undefined);
+            return openSkySnapshot();
+        },
+    });
+    const { body } = await service.getFlights(regressionBbox);
+    assert.equal(body.source, 'opensky');
+    assert.equal(body.isSimulated, false);
+    assert.equal(body.upstreamStatus, 401);
+    assert.deepEqual(body.upstreamFailures, [{ source: 'opensky', phase: 'oauth', status: 401, reason: 'http_error' }]);
+    assert.equal(JSON.stringify(body).includes('regression-secret'), false);
+    assert.equal(body.flights[0].icao24, 'aabbee');
+    assert.equal(body.flights[0].callsign, 'TEST123');
+    assert.equal(body.flights[0].true_track, 275);
+    assert.equal(body.flights[0].longitude, 9);
+});
+
+for (const status of [401, 403, 429, 503]) {
+    test(`ADS-B HTTP ${status} falls through to OpenSky with preserved diagnostics`, async () => {
+        const service = createFlightService({
+            preferAdsbPrimary: true,
+            fetchImpl: (url) => url.includes('adsb.lol')
+                ? Promise.resolve(new Response('untrusted upstream details', { status }))
+                : Promise.resolve(openSkySnapshot()),
+        });
+        const { body } = await service.getFlights(regressionBbox);
+        assert.equal(body.source, 'opensky');
+        assert.equal(body.isSimulated, false);
+        assert.equal(body.upstreamStatus, status);
+        assert.equal(body.errorReason, 'http_error');
+        assert.equal(body.upstreamFailures[0].source, 'adsb.lol');
+        assert.equal(body.flights.length, 1);
+    });
+}
+
+test('All upstream failures and the overview OpenSky attempt appear in the simulated response', async () => {
+    const service = createFlightService({
+        preferAdsbPrimary: true,
+        fetchImpl: async (url) => new Response(null, { status: url.includes('adsb.lol') ? 429 : 503 }),
+    });
+    const { body } = await service.getFlights({ lat_min: -60, lon_min: -180, lat_max: 75, lon_max: 180 });
+    assert.equal(body.source, 'simulation');
+    assert.equal(body.isSimulated, true);
+    assert.equal(body.flights.length, 20);
+    assert.equal(body.upstreamStatus, 503);
+    assert.ok(body.upstreamFailures.some(({ source, status }) => source === 'adsb.lol' && status === 429));
+    assert.equal(body.upstreamFailures.at(-1).source, 'opensky');
+});
+
+test('Worker reads env bindings, refreshes rejected tokens, and matches Express transport', async (t) => {
+    const realFetch = globalThis.fetch;
+    const { createApp } = require('../server');
+    const { readConfig } = require('../lib/config');
+    const { default: worker } = await import('../worker.js');
+    let authCalls = 0;
+    let stateCalls = 0;
+    const upstream = async (url, init) => {
+        if (url.endsWith('/oauth')) {
+            assert.equal(init.body.get('client_id'), 'worker-client');
+            assert.equal(init.body.get('client_secret'), 'worker-secret');
+            return Response.json({ access_token: `test-${++authCalls}`, expires_in: 1800 });
+        }
+        assert.match(url, /^https:\/\/states.example\/states\/all\?/);
+        stateCalls++;
+        if (stateCalls === 1) return new Response(null, { status: 401 });
+        assert.equal(init.headers.Authorization, `Bearer test-${stateCalls === 2 ? 2 : 3}`);
+        return openSkySnapshot();
+    };
+    t.mock.method(globalThis, 'fetch', upstream);
+
+    const env = {
+        ADSB_PRIMARY: 'false',
+        OPENSKY_CLIENT_ID: 'worker-client',
+        OPENSKY_CLIENT_SECRET: 'worker-secret',
+        OPENSKY_AUTH_URL: 'https://auth.example/oauth',
+        OPENSKY_API_BASE: 'https://states.example',
+    };
+    const workerResponse = await worker.fetch(new Request(`http://worker.example${regressionPath}`), env);
+    assert.equal(authCalls, 2);
+    const workerCached = await worker.fetch(new Request(`http://worker.example${regressionPath}`), env);
+    assert.equal(stateCalls, 2);
+    assert.deepEqual(await workerCached.json(), await workerResponse.clone().json());
+
+    const app = createApp(createFlightService({ ...readConfig(env), fetchImpl: upstream }));
+    const server = await new Promise((resolve) => {
+        const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+    });
+    t.after(() => server.close());
+    const nodeResponse = await realFetch(`http://127.0.0.1:${server.address().port}${regressionPath}`);
+    assert.equal(nodeResponse.status, workerResponse.status);
+    for (const header of ['access-control-allow-origin', 'cache-control', 'content-type']) {
+        const expected = header === 'cache-control' ? 'public, max-age=8, s-maxage=10, stale-while-revalidate=15'
+            : workerResponse.headers.get(header);
+        assert.equal(nodeResponse.headers.get(header), expected);
+    }
+    const { timestamp: _workerTime, ...workerBody } = await workerResponse.json();
+    const { timestamp: _nodeTime, ...nodeBody } = await nodeResponse.json();
+    assert.deepEqual(workerBody.upstreamFailures, [
+        { source: 'opensky', phase: 'states', status: 401, reason: 'http_error' },
+    ]);
+    assert.deepEqual(nodeBody, {
+        ...workerBody, upstreamFailures: [], upstreamStatus: null, errorReason: null,
+    });
+});
+
+test('Expired live snapshots are served stale after 429 and repeated requests honor cooldown', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    let adsbCalls = 0;
+    const service = createFlightService({
+        preferAdsbPrimary: true,
+        bboxCacheTtlMs: 10,
+        tileCacheTtlMs: 10,
+        fetchImpl: async (url) => {
+            if (!url.includes('adsb.lol')) return new Response(null, { status: 503 });
+            adsbCalls++;
+            if (adsbCalls > 1) return new Response(null, { status: 429, headers: { 'Retry-After': '30' } });
+            return Response.json({ now: Date.now(), ac: [{ hex: 'aabbef', lat: 51, lon: 9,
+                alt_baro: 34_000, gs: 440, seen_pos: 0.5 }] });
+        },
+    });
+    const live = await service.getFlights(regressionBbox);
+    assert.equal(live.body.flights.length, 1);
+    t.mock.timers.tick(12_500);
+    const stale = await service.getFlights(regressionBbox);
+    assert.equal(stale.body._stale, true);
+    assert.equal(stale.body.isSimulated, false);
+    assert.equal(stale.body._meta.sourceTimestamp, live.body._meta.sourceTimestamp);
+    assert.ok(stale.body.upstreamFailures.some(({ status }) => status === 429));
+    assert.equal(service.isAdsbCoolingDown(), true);
+    await service.getFlights(regressionBbox);
+    assert.equal(adsbCalls, 2);
+});
