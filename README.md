@@ -13,7 +13,7 @@ A full-stack, real-time global aviation radar web application built with **React
 
 ## Features
 
-- **Multi-Scale Airspace Coverage** — Automatically adapts ADS-B queries across airport-level, regional/continental, and worldwide corridor viewports without payload errors.
+- **Multi-Scale Airspace Coverage** — Automatically adapts ADS-B queries across airport-level, regional/continental, and worldwide corridor viewports with provider-bounded queries. Regional and world views show sampled coverage.
 - **20 Hz Spherical Dead-Reckoning** — Extrapolates airborne aircraft along great-circle courses in real time using ground speed, true track, and turn rate with smooth quadratic poll blending and accurate `✈` bearing alignment.
 - **Takeoff-to-Live Flight Trajectories** — Renders full active flight-leg trajectories with antimeridian-safe GeoJSON segments and continuously connects the trail tip to the moving aircraft in real time.
 - **Aircraft, Airline & Country Enrichment** — Resolves registration countries from ICAO 24-bit hex blocks and tail prefixes, decodes aircraft models and airline callsigns, and applies a level-flight deadband (`±100 ft/min`) to vertical rate indicators.
@@ -66,6 +66,8 @@ global-real-time-flight-tracker/
 ├── .github/workflows/deploy.yml   # Automated lint, test, build & GitHub Pages deployment
 ├── backend/
 │   ├── lib/
+│   │   ├── config.js              # Runtime configuration and defaults
+│   │   ├── httpApi.js             # Shared routing, CORS, and cache policy
 │   │   ├── flightService.js       # Shared API service orchestration & caching
 │   │   ├── flightUtils.js         # Viewport planning, coordinate math & telemetry transforms
 │   │   ├── icaoCountry.js         # ICAO24 country ranges, aircraft models & airline lookup
@@ -139,6 +141,7 @@ All endpoints accept `GET` requests and return JSON:
 | Endpoint | Parameters | Description |
 |---|---|---|
 | `GET /` | — | Service health status |
+| `GET /api/diagnostics` | — | ADS-B upstream HTTP status and latency |
 | `GET /api/flights` | `lat_min`, `lon_min`, `lat_max`, `lon_max` | Airborne flights for the active map viewport |
 | `GET /api/search` | `q` | Worldwide live lookup by callsign, ICAO24 hex, or registration |
 | `GET /api/flight-info` | `icao24` | Route and aircraft metadata for a selected flight |
@@ -161,13 +164,78 @@ npm test
 npm run build
 ```
 
+### Live API verification and deployment
+
+The flight response uses the same envelope for live, stale, and simulated data. Inspect
+`source`, `isSimulated`, `_stale`, and `_meta.sourceTimestamp` to identify what the map
+is displaying. `upstreamFailures` lists provider names, phases, HTTP statuses, and
+reason codes. A valid empty live response remains empty.
+
+Run a local Worker from the repository root. Put optional OpenSky credentials in
+`backend/.dev.vars` using the names in `backend/.env.example`.
+
+```bash
+cd backend
+npm ci
+npx wrangler dev --port 8787
+```
+
+From a second terminal:
+
+```bash
+cd backend
+API_BASE=http://localhost:8787 REQUIRE_LIVE=1 npm run smoke
+```
+
+Verify OAuth independently after saving the OpenSky values in `backend/.env`.
+This command prints only the status and whether an access token was returned.
+
+```bash
+cd backend
+node --env-file=.env -e '
+  const config = require("./lib/config").readConfig(process.env);
+  const {clientId, clientSecret} = config.getCredentials();
+  if (!clientId || !clientSecret) throw new Error("Missing OpenSky credentials");
+  fetch(config.openSkyAuthUrl, {
+    method: "POST",
+    body: new URLSearchParams({grant_type:"client_credentials",client_id:clientId,client_secret:clientSecret}),
+    signal: AbortSignal.timeout(config.openSkyTimeoutMs)
+  }).then(async response => {
+    const token = Boolean((await response.json()).access_token);
+    console.log("HTTP", response.status, "token received:", token);
+    process.exitCode = response.ok && token ? 0 : 1;
+  }).catch(() => { console.error("OpenSky token verification failed"); process.exitCode = 1; });
+'
+```
+
+Deploy the Worker after local checks pass, using the Cloudflare account that owns
+`global-flight-tracker-api`. Use `wrangler secret put` for each OpenSky binding if
+the production secrets need to be set or rotated.
+
+```bash
+cd backend
+npm run check:worker
+npm run deploy
+REQUIRE_LIVE=1 npm run smoke
+```
+
+Configure GitHub Pages to use GitHub Actions. Set the `VITE_MAPBOX_TOKEN` repository
+secret. The optional `VITE_API_URL` and `VITE_BASE_PATH` repository variables override
+the defaults for this repository. Merging to `main` starts the Pages workflow. To
+rerun the deployment from an authenticated GitHub CLI, use:
+
+```bash
+gh workflow run deploy.yml --ref main
+gh run list --workflow deploy.yml --branch main --limit 1
+```
+
 ---
 
 ## Security Notes
 
 - Never commit `.env`, `.env.local`, API keys, or OAuth credentials to version control.
 - Restrict your public Mapbox token (`VITE_MAPBOX_TOKEN`) by allowed URL origins in your Mapbox account dashboard.
-- Configure production build variables exclusively through encrypted CI/CD repository secrets.
+- Store credentials as Cloudflare secrets and the Mapbox token as a GitHub Actions secret. Use GitHub repository variables for public settings such as `VITE_API_URL` and `VITE_BASE_PATH`.
 
 ---
 

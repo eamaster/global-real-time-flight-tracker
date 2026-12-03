@@ -67,8 +67,8 @@ jobs:
           ls -la dist/
         env:
           VITE_MAPBOX_TOKEN: ${{ secrets.VITE_MAPBOX_TOKEN }}
-          VITE_API_URL: https://global-flight-tracker-api.smah0085.workers.dev
-          VITE_BASE_PATH: /global-real-time-flight-tracker/
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+          VITE_BASE_PATH: ${{ vars.VITE_BASE_PATH }}
           GITHUB_ACTIONS: 'true'
 
       - name: Configure GitHub Pages

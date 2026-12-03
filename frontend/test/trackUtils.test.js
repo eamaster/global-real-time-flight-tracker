@@ -166,3 +166,23 @@ test('apiClient isolates per-attempt timeouts from caller AbortController and fa
     assert.equal(callerController.signal.aborted, false);
 });
 
+
+test('flight snapshots validate telemetry and preserve live and simulated feed states', async () => {
+    const { readFlightSnapshot, resolveFlightTrack, trackPathToCoordinates } = await import('../src/utils/trackUtils.js');
+    const bounds = { lat_min: 49, lon_min: 8, lat_max: 52, lon_max: 10 };
+    const aircraft = { icao24: 'ABC123', callsign: 'EX123', latitude: 51, longitude: 9, true_track: 275, altitude_ft: 32_808 };
+    const data = {
+        flights: [aircraft, { ...aircraft, latitude: null }, { ...aircraft, longitude: 181 }],
+        isSimulated: false, _meta: { sourceTimestamp: 10 },
+    };
+    const live = readFlightSnapshot(data, bounds);
+    assert.deepEqual(live.flights, [{ ...aircraft, icao24: 'abc123' }]);
+    assert.equal(live.sourceTimestampSec, 10);
+    assert.equal(resolveFlightTrack(live.flights[0]), 275);
+    assert.deepEqual(trackPathToCoordinates([[10, aircraft.latitude, aircraft.longitude]]), [[9, 51]]);
+    assert.equal(live.warning, null);
+    assert.match(readFlightSnapshot({ ...data, _stale: true }, bounds).warning, /recently received/);
+    assert.match(readFlightSnapshot({ ...data, isSimulated: true }, bounds).warning, /simulated/);
+    assert.equal(readFlightSnapshot({ flights: [], _fallback: true }, bounds).isSimulated, true);
+    assert.throws(() => readFlightSnapshot({}, bounds), /Invalid flight response/);
+});

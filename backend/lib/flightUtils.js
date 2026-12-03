@@ -12,37 +12,22 @@ const {
     getAirlineByCallsign,
 } = require('./icaoCountry');
 
-const MIN_ALTITUDE_M = 30;               // ~100 ft — keeps final-approach & helicopter flights while excluding ground clutter
-const MIN_SPEED_MPS = 15;                // ~29 kts — keeps slow climbs/helicopters while excluding parked aircraft
-const MAX_POSITION_AGE_S = 300;          // 5 minutes
-const MAX_BBOX_DEGREES = 80;             // Max span for single OpenSky bbox query
-const OVERVIEW_BBOX_THRESHOLD_DEG = 80;  // Switch to global corridor overview above this span
-const ADSB_LOL_MAX_RADIUS_NM = 250;      // Local high-density point radius (nm)
-const ADSB_LOL_MAX_DIST_NM = 650;        // Safe wide-area radius cap (<300 KB JSON, stays well within Worker 10ms CPU limit)
-const OVERVIEW_HUB_RADIUS_NM = 300;      // Corridor radius for global zoom hubs
-const MAX_ADSB_TILES = 3;                // Strict cap (<=3 subrequests) to avoid 429s & Worker connection queueing
-const MAX_RETURNED_FLIGHTS = 450;        // Compact response payload (~90 KB) for fast transfer on zoom changes
-const EARTH_RADIUS_NM = 3440.065;        // Mean Earth radius in nautical miles
-
-/**
- * Curated global aviation corridor centers (300nm radius each) for wide/world zoom levels.
- * Compact radius avoids multi-megabyte upstream JSON payloads and Worker CPU timeouts,
- * while fixed coordinates maximize Cloudflare Edge Cache hit rates across all users.
- */
-const GLOBAL_MACRO_SECTORS = [
-    { id: 'eu-west',   lat: 50.5, lon:   4.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // London / Paris / Amsterdam / Frankfurt
-    { id: 'eu-east',   lat: 44.0, lon:  21.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Central-East Europe / Istanbul corridor
-    { id: 'us-east',   lat: 40.0, lon: -77.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // New York / Washington / Chicago / Toronto
-    { id: 'us-west',   lat: 35.5, lon: -118.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Los Angeles / San Francisco / Southwest
-    { id: 'me-gulf',   lat: 25.3, lon:  53.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Dubai / Doha / Abu Dhabi / Gulf corridor
-    { id: 'asia-east', lat: 34.5, lon: 135.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Tokyo / Osaka / Seoul corridor
-    { id: 'asia-se',   lat:  5.0, lon: 102.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Singapore / Kuala Lumpur / Bangkok
-    { id: 'asia-in',   lat: 22.0, lon:  77.0, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Mumbai / Delhi corridor
-    { id: 'au-east',   lat: -33.5, lon: 150.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Sydney / Melbourne / Brisbane
-    { id: 'latam',     lat: -23.0, lon: -46.5, radiusNm: OVERVIEW_HUB_RADIUS_NM }, // Sao Paulo / Rio de Janeiro
-];
-
-const GLOBAL_AVIATION_HUBS = GLOBAL_MACRO_SECTORS;
+const { normalizeIcao24 } = require('./openskyApi');
+const {
+    SIMULATED_FLIGHT_COUNT,
+    MIN_ALTITUDE_M,
+    MIN_SPEED_MPS,
+    MAX_POSITION_AGE_S,
+    MAX_BBOX_DEGREES,
+    OVERVIEW_BBOX_THRESHOLD_DEG,
+    ADSB_LOL_MAX_RADIUS_NM,
+    ADSB_LOL_MAX_DIST_NM,
+    MAX_ADSB_TILES,
+    MAX_RETURNED_FLIGHTS,
+    EARTH_RADIUS_NM,
+    GLOBAL_MACRO_SECTORS,
+    GLOBAL_AVIATION_HUBS,
+} = require('./config');
 
 /**
  * Maps OpenSky numeric aircraft category codes to readable descriptions.
@@ -141,7 +126,7 @@ const parseAndNormalizeBbox = ({ lat_min, lon_min, lat_max, lon_max } = {}) => {
  * Transforms a raw OpenSky state vector array into a named, enriched flight object.
  */
 const transformState = (state, extra = {}) => {
-    const icao24 = state[0] ? String(state[0]).trim().toLowerCase() : null;
+    const icao24 = normalizeIcao24(state[0]);
     const callsign = state[1] ? String(state[1]).trim() || null : null;
     const lon = state[5] != null ? parseFloat(state[5]) : null;
     const lat = state[6] != null ? parseFloat(state[6]) : null;
@@ -288,9 +273,8 @@ const bboxCenterAndRadiusNm = (minLat, maxLat, minLon, maxLon) => {
 /**
  * Plan quantized adsb.lol query tiles (strictly <= MAX_ADSB_TILES = 3 subrequests):
  * - Local (<= 250nm): 1 quantized point query (0.5° grid, 25nm radius steps)
- * - Medium Regional (250nm..650nm): 1 compact wide-radius query (1° grid, 50nm steps)
- * - Large Continental (650nm..80° span): 2 balanced 550nm circles
- * - Global overview (> 80° span): up to 3 compact 300nm corridor hubs
+ * - Regional (above 250nm, within 80° span): 2 bounded circles
+ * - Global overview (> 80° span): up to 3 compact 250nm corridor hubs
  * Capping circle radii keeps upstream payloads compact (< 400 KB) and Worker CPU well within 10ms.
  */
 const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
@@ -299,7 +283,7 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
     const centerLat = (minLat + maxLat) / 2;
     const centerLon = (minLon + maxLon) / 2;
 
-    // 1. Wide / Global overview (> 80°): pick up to MAX_ADSB_TILES (3) compact 300nm corridor hubs inside/near bbox
+    // 1. Wide / Global overview (> 80°): pick up to MAX_ADSB_TILES (3) compact 250nm corridor hubs inside/near bbox
     if (width > OVERVIEW_BBOX_THRESHOLD_DEG || height > OVERVIEW_BBOX_THRESHOLD_DEG) {
         const margin = 8;
         const inView = GLOBAL_MACRO_SECTORS.filter(
@@ -344,24 +328,7 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
         };
     }
 
-    // 3. Medium Regional viewport (250nm < neededNm <= 650nm): 1 compact wide-radius query
-    if (single.neededNm <= ADSB_LOL_MAX_DIST_NM) {
-        const qLat = Math.max(-85, Math.min(85, Math.round(single.centerLat)));
-        const qLon = Math.max(-180, Math.min(180, Math.round(single.centerLon)));
-        const bufferedRadius = Math.min(ADSB_LOL_MAX_DIST_NM, single.neededNm + 50);
-        const qRadius = Math.min(ADSB_LOL_MAX_DIST_NM, Math.ceil(bufferedRadius / 50) * 50);
-        return {
-            mode: 'regional',
-            tiles: [{
-                key: `reg:${qLat}:${qLon}:${qRadius}`,
-                lat: qLat,
-                lon: qLon,
-                radiusNm: qRadius,
-            }],
-        };
-    }
-
-    // 4. Large Continental viewport (neededNm > 650nm within <=80° span): 2 balanced 550nm circles
+    // Larger viewports sample two bounded regions.
     const splitHorizontally = width >= height;
     const halves = splitHorizontally
         ? [
@@ -373,7 +340,7 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
             { lat: minLat + height * 0.73, lon: centerLon },
         ];
 
-    const continentalRadius = 550;
+    const continentalRadius = ADSB_LOL_MAX_RADIUS_NM;
     return {
         mode: 'regional',
         tiles: halves.slice(0, 2).map((pt) => {
@@ -427,7 +394,7 @@ const adsbLolToOpenSkyState = (ac, now = Math.floor(Date.now() / 1000)) => {
         ? ac.baro_rate
         : (typeof ac.geom_rate === 'number' ? ac.geom_rate : null);
     const verticalRateMps = fpm != null ? fpm * 0.00508 : null;
-    const icao24 = (ac.hex || '').trim().toLowerCase();
+    const icao24 = normalizeIcao24(ac.hex);
     const registration = typeof ac.r === 'string' ? ac.r.trim() : null;
     const originCountry = resolveOriginCountry(null, icao24, registration);
 
@@ -661,7 +628,7 @@ const buildAdsbLolResponse = (aircraft, minLat, maxLat, minLon, maxLon, extraMet
  */
 const generateFallbackFlights = (minLat, maxLat, minLon, maxLon) => {
     const sampleFlights = [];
-    const numFlights = 20;
+    const numFlights = SIMULATED_FLIGHT_COUNT;
     const now = Math.floor(Date.now() / 1000);
 
     const templates = [

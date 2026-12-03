@@ -1,9 +1,11 @@
-import { useRef, useEffect, useState, useCallback, useMemo } from 'react';
+import { useRef, useEffect, useState, useCallback } from 'react';
 import mapboxgl from 'mapbox-gl';
 import {
     MAPBOX_TOKEN,
     FALLBACK_API_URL,
     MAP_STYLE,
+    FLIGHT_INFO_PATH,
+    FLIGHT_TRACK_PATH,
     DEFAULT_CENTER,
     DEFAULT_ZOOM,
     BOUNDS_DEBOUNCE_MS,
@@ -73,28 +75,15 @@ const FlightMap = ({
     onBoundsChangeRef.current = onBoundsChange;
     onSelectAircraftRef.current = onSelectAircraft;
 
-    // Validate coordinates before kinematics & WebGL layer rendering
-    const validFlights = useMemo(() => {
-        return flights.filter(
-            (flight) =>
-                flight &&
-                flight.icao24 &&
-                Number.isFinite(flight.latitude) &&
-                Number.isFinite(flight.longitude) &&
-                Math.abs(flight.latitude) <= 85 &&
-                Math.abs(flight.longitude) <= 180
-        );
+    validFlightsRef.current = flights;
+
+    useEffect(() => {
+        onValidFlightCountChange?.(flights.length);
+    }, [flights.length, onValidFlightCountChange]);
+
+    useEffect(() => {
+        recordFlightPositions(flightPositionHistory.current, flights);
     }, [flights]);
-
-    validFlightsRef.current = validFlights;
-
-    useEffect(() => {
-        onValidFlightCountChange?.(validFlights.length);
-    }, [validFlights.length, onValidFlightCountChange]);
-
-    useEffect(() => {
-        recordFlightPositions(flightPositionHistory.current, validFlights);
-    }, [validFlights]);
 
     // Compute current dead-reckoned + smoothly blended position for a single kinematic entry
     const evaluateKinematicState = useCallback((state, nowMs) => {
@@ -239,8 +228,8 @@ const FlightMap = ({
             };
 
             const [flightInfo, track] = await Promise.all([
-                fetchApiWithFailover(`/api/flight-info?icao24=${encodeURIComponent(icao)}`, requestOptions).catch(() => null),
-                fetchApiWithFailover(`/api/flight-track?icao24=${encodeURIComponent(icao)}`, requestOptions).catch(() => null),
+                fetchApiWithFailover(`${FLIGHT_INFO_PATH}?icao24=${encodeURIComponent(icao)}`, requestOptions).catch(() => null),
+                fetchApiWithFailover(`${FLIGHT_TRACK_PATH}?icao24=${encodeURIComponent(icao)}`, requestOptions).catch(() => null),
             ]);
 
             if (detailController.signal.aborted || selectedFlightIcao.current !== icao) return;
@@ -541,7 +530,7 @@ const FlightMap = ({
     useEffect(() => {
         if (!isMapLoaded || !map.current) return;
 
-        if (validFlights.length === 0) {
+        if (flights.length === 0) {
             kinematicStatesRef.current.clear();
             map.current.getSource('flights')?.setData({
                 type: 'FeatureCollection',
@@ -557,7 +546,7 @@ const FlightMap = ({
 
         const nextStates = new Map();
 
-        for (const flight of validFlights) {
+        for (const flight of flights) {
             const icao = normalizeIcao24(flight.icao24);
             if (!icao) continue;
 
@@ -655,7 +644,7 @@ const FlightMap = ({
                 updateTrailStatusInPopup();
             }
         }
-    }, [validFlights, sourceTimestampSec, isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTrailStatusInPopup]);
+    }, [flights, sourceTimestampSec, isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTrailStatusInPopup]);
 
     // Throttled 20 Hz kinematic render loop — moves symbols, anchors popup, and extends live trail tip
     useEffect(() => {

@@ -17,3 +17,12 @@ mode = "smart"
 
 [vars]
 # Non-secret runtime vars can go here.
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+
+[observability.traces]
+enabled = true

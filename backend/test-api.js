@@ -1,72 +1,87 @@
 #!/usr/bin/env node
+const assert = require('node:assert/strict');
+const { readConfig } = require('./lib/config');
 
-/**
- * Live smoke test for the Flight Tracker API (Cloudflare Worker or local server).
- * Usage:
- *   API_BASE=http://localhost:3001 node test-api.js
- *   node test-api.js  # defaults to production Cloudflare Worker
- */
+const origin = 'https://flight-tracker-smoke.example';
+const smokeCases = [
+    ['Health', '/', 200],
+    ['Diagnostics', '/api/diagnostics', 200],
+    ['Local New York', '/api/flights?lat_min=40.2&lon_min=-74.5&lat_max=41.2&lon_max=-73.2', 200],
+    ['Regional Europe', '/api/flights?lat_min=38&lon_min=-8&lat_max=60&lon_max=28', 200],
+    ['Wide Europe/Atlantic', '/api/flights?lat_min=20&lon_min=-45&lat_max=68&lon_max=65', 200],
+    ['Global overview', '/api/flights?lat_min=-60&lon_min=-180&lat_max=75&lon_max=180', 200],
+    ['Search', '/api/search?q=THY', 200],
+    ['Invalid coordinates', '/api/flights?lat_min=abc&lon_min=0&lat_max=10&lon_max=10', 400],
+    ['Missing coordinates', '/api/flights', 400],
+    ['CORS preflight', '/api/flights', 204, 'OPTIONS'],
+];
 
-async function runSmokeTests(baseOverride) {
-    const apiBase = (baseOverride || process.env.API_BASE || 'https://global-flight-tracker-api.smah0085.workers.dev').replace(/\/+$/, '');
-
-    const cases = [
-        { name: 'Health check', path: '/', expectStatus: 200 },
-        { name: 'Local area (New York)', path: '/api/flights?lat_min=40.2&lon_min=-74.5&lat_max=41.2&lon_max=-73.2', expectStatus: 200 },
-        { name: 'Regional Europe (Zoom 5)', path: '/api/flights?lat_min=38&lon_min=-8&lat_max=60&lon_max=28', expectStatus: 200 },
-        { name: 'Wide Zoom-Out Europe/Atlantic (Zoom 3)', path: '/api/flights?lat_min=20&lon_min=-45&lat_max=68&lon_max=65', expectStatus: 200 },
-        { name: 'Global overview (Zoom 1.5)', path: '/api/flights?lat_min=-60&lon_min=-180&lat_max=75&lon_max=180', expectStatus: 200 },
-        { name: 'Global flight search', path: '/api/search?q=THY', expectStatus: 200 },
-        { name: 'Invalid coordinates (400)', path: '/api/flights?lat_min=abc&lon_min=0&lat_max=10&lon_max=10', expectStatus: 400 },
-    ];
-
-    console.log(`Testing API Base: ${apiBase}\n`);
+async function runSmokeTests(baseOverride, { requireLive = process.env.REQUIRE_LIVE === '1' } = {}) {
+    const apiBase = baseOverride || readConfig(process.env).apiBase;
     let failures = 0;
-    let sampleHex = null;
-
-    for (const tc of cases) {
+    let sampleHex;
+    for (const [name, path, status, method = 'GET'] of smokeCases) {
         const start = Date.now();
         try {
-            const res = await fetch(`${apiBase}${tc.path}`);
-            const ms = Date.now() - start;
-            const json = await res.json().catch(() => ({}));
-            const ok = res.status === tc.expectStatus;
-            if (!ok) failures++;
-            if (!sampleHex && Array.isArray(json.flights) && json.flights[0]?.icao24) {
-                sampleHex = json.flights[0].icao24;
+            const response = await fetch(new URL(path, apiBase), {
+                method, headers: { Origin: origin }, signal: AbortSignal.timeout(25_000),
+            });
+            assert.equal(response.status, status);
+            assert.equal(response.headers.get('access-control-allow-origin'), '*');
+            if (method === 'OPTIONS') {
+                assert.match(response.headers.get('access-control-allow-methods'), /GET/);
             }
-            const summary = Array.isArray(json.flights) ? `flights=${json.flights.length}` : (json.status || json.message || '');
-            console.log(`${ok ? 'PASS' : 'FAIL'} [${res.status}] ${tc.name} (${ms}ms) ${summary}`);
-        } catch (err) {
+            const body = status === 204 ? null : await response.json();
+            if (status === 200 && path.startsWith('/api/flights?')) {
+                assert.ok(Array.isArray(body.flights));
+                assert.ok(['opensky', 'adsb.lol', 'simulation'].includes(body.source));
+                assert.equal(body.isSimulated, body._fallback);
+                assert.equal(body.isSimulated, body.source === 'simulation');
+                assert.ok(Number.isFinite(body.timestamp));
+                assert.ok(Number.isFinite(body._meta.sourceTimestamp));
+                assert.ok(Array.isArray(body.upstreamFailures));
+                assert.ok(body.upstreamStatus === null || Number.isInteger(body.upstreamStatus));
+                assert.ok(body.errorReason === null || typeof body.errorReason === 'string');
+                if (body.isSimulated || body._stale) {
+                    assert.equal(response.headers.get('cache-control'), 'no-store');
+                }
+                if (requireLive) assert.ok(!body.isSimulated && !body._stale && body.flights.length,
+                    `Expected current live aircraft, received ${body.source} (${JSON.stringify(body.upstreamFailures)})`);
+                for (const flight of body.flights) {
+                    assert.match(flight.icao24, /^[0-9a-f]{6}$/);
+                    assert.ok(Number.isFinite(flight.longitude) && Math.abs(flight.longitude) <= 180);
+                    assert.ok(Number.isFinite(flight.latitude) && Math.abs(flight.latitude) <= 90);
+                }
+                if (!body.isSimulated) sampleHex ||= body.flights[0]?.icao24;
+            }
+            console.log(`PASS [${status}] ${name} (${Date.now() - start}ms)`,
+                body?.source ?? '', body?.flights?.length ?? '');
+        } catch (error) {
             failures++;
-            console.error(`FAIL [ERR] ${tc.name}: ${err.message}`);
+            console.error(`FAIL ${name}: ${error.message}`);
         }
     }
 
     if (sampleHex) {
-        const start = Date.now();
         try {
-            const res = await fetch(`${apiBase}/api/flight-track?icao24=${encodeURIComponent(sampleHex)}`);
-            const ms = Date.now() - start;
-            const json = await res.json().catch(() => ({}));
-            const waypoints = Array.isArray(json.path) ? json.path.length : 0;
-            const ok = res.status === 200 && Array.isArray(json.path);
-            if (!ok) failures++;
-            console.log(`${ok ? 'PASS' : 'FAIL'} [${res.status}] Live flight trail (${sampleHex}) (${ms}ms) waypoints=${waypoints}`);
-        } catch (err) {
+            const response = await fetch(new URL(`/api/flight-track?icao24=${sampleHex}`, apiBase), {
+                headers: { Origin: origin }, signal: AbortSignal.timeout(25_000),
+            });
+            assert.equal(response.status, 200);
+            assert.equal(response.headers.get('access-control-allow-origin'), '*');
+            const track = await response.json();
+            assert.ok(Array.isArray(track.path));
+            console.log(`PASS [200] Flight track (${track.path.length} waypoints)`);
+        } catch (error) {
             failures++;
-            console.error(`FAIL [ERR] Live flight trail: ${err.message}`);
+            console.error(`FAIL Flight track: ${error.message}`);
         }
-    }
-
-    if (failures > 0) {
-        process.exitCode = 1;
     }
     return failures;
 }
 
 if (require.main === module) {
-    runSmokeTests();
+    runSmokeTests().then((failures) => { process.exitCode = failures > 0 ? 1 : 0; });
 }
 
 module.exports = { runSmokeTests };

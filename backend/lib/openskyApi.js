@@ -7,11 +7,7 @@
  * Historical: use firstSeen from GET /flights/aircraft as the time parameter.
  */
 
-const OPENSKY_API_BASE = 'https://opensky-network.org/api';
-const OPENSKY_AUTH_URL = 'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token';
-const LIVE_TRACK_TIME = 0;
-const FLIGHT_INFO_WINDOW_S = 86_400;
-const OPENSKY_SUBREQUEST_TIMEOUT_MS = 4_500;
+const { OPENSKY_API_BASE, OPENSKY_AUTH_URL, LIVE_TRACK_TIME, FLIGHT_INFO_WINDOW_S, OPENSKY_SUBREQUEST_TIMEOUT_MS } = require('./config');
 
 const normalizeIcao24 = (icao24) => {
     if (icao24 == null || typeof icao24 !== 'string') return null;
@@ -46,22 +42,22 @@ const trackPathToCoordinates = (path) =>
 
 const hasDrawableTrack = (path) => trackPathToCoordinates(path).length > 1;
 
-const buildStatesBboxUrl = (minLat, minLon, maxLat, maxLon) =>
-    `${OPENSKY_API_BASE}/states/all?lamin=${minLat}&lomin=${minLon}&lamax=${maxLat}&lomax=${maxLon}&extended=1`;
+const buildStatesBboxUrl = (minLat, minLon, maxLat, maxLon, base = OPENSKY_API_BASE) =>
+    `${base}/states/all?lamin=${minLat}&lomin=${minLon}&lamax=${maxLat}&lomax=${maxLon}&extended=1`;
 
-const buildStatesIcaoUrl = (icao24) =>
-    `${OPENSKY_API_BASE}/states/all?icao24=${normalizeIcao24(icao24)}&extended=1`;
+const buildStatesIcaoUrl = (icao24, base = OPENSKY_API_BASE) =>
+    `${base}/states/all?icao24=${normalizeIcao24(icao24)}&extended=1`;
 
-const buildTrackUrl = (icao24, time = LIVE_TRACK_TIME) =>
-    `${OPENSKY_API_BASE}/tracks/all?icao24=${normalizeIcao24(icao24)}&time=${time}`;
+const buildTrackUrl = (icao24, time = LIVE_TRACK_TIME, base = OPENSKY_API_BASE) =>
+    `${base}/tracks/all?icao24=${normalizeIcao24(icao24)}&time=${time}`;
 
-const buildAircraftFlightsUrl = (icao24, begin, end) =>
-    `${OPENSKY_API_BASE}/flights/aircraft?icao24=${normalizeIcao24(icao24)}&begin=${begin}&end=${end}`;
+const buildAircraftFlightsUrl = (icao24, begin, end, base = OPENSKY_API_BASE) =>
+    `${base}/flights/aircraft?icao24=${normalizeIcao24(icao24)}&begin=${begin}&end=${end}`;
 
 const pickLatestFlight = (flights) =>
     (Array.isArray(flights) && flights.length > 0 ? flights[flights.length - 1] : null);
 
-async function fetchOpenSkyTrack(icao24, { getAuthHeaders, fetchJson, timeoutMs = OPENSKY_SUBREQUEST_TIMEOUT_MS }) {
+async function fetchOpenSkyTrack(icao24, { getAuthHeaders, fetchJson, timeoutMs = OPENSKY_SUBREQUEST_TIMEOUT_MS, baseUrl = OPENSKY_API_BASE }) {
     const icao = normalizeIcao24(icao24);
     if (!icao) {
         return { track: emptyTrackResponse(icao24), error: 'invalid_icao24' };
@@ -71,7 +67,7 @@ async function fetchOpenSkyTrack(icao24, { getAuthHeaders, fetchJson, timeoutMs 
 
     const tryTrack = async (time) => {
         try {
-            const data = await fetchJson(buildTrackUrl(icao, time), headers, timeoutMs);
+            const data = await fetchJson(buildTrackUrl(icao, time, baseUrl), headers, timeoutMs);
             return normalizeTrackResponse(data, icao);
         } catch (error) {
             if (error?.status === 404) return emptyTrackResponse(icao);
@@ -89,7 +85,7 @@ async function fetchOpenSkyTrack(icao24, { getAuthHeaders, fetchJson, timeoutMs 
         let flights;
         try {
             flights = await fetchJson(
-                buildAircraftFlightsUrl(icao, now - FLIGHT_INFO_WINDOW_S, now),
+                buildAircraftFlightsUrl(icao, now - FLIGHT_INFO_WINDOW_S, now, baseUrl),
                 headers,
                 timeoutMs
             );
@@ -116,7 +112,7 @@ async function fetchOpenSkyTrack(icao24, { getAuthHeaders, fetchJson, timeoutMs 
     }
 }
 
-async function fetchOpenSkyFlightInfo(icao24, { getAuthHeaders, fetchJson, timeoutMs = OPENSKY_SUBREQUEST_TIMEOUT_MS }) {
+async function fetchOpenSkyFlightInfo(icao24, { getAuthHeaders, fetchJson, timeoutMs = OPENSKY_SUBREQUEST_TIMEOUT_MS, baseUrl = OPENSKY_API_BASE }) {
     const icao = normalizeIcao24(icao24);
     if (!icao) return null;
 
@@ -125,7 +121,7 @@ async function fetchOpenSkyFlightInfo(icao24, { getAuthHeaders, fetchJson, timeo
 
     try {
         const flights = await fetchJson(
-            buildAircraftFlightsUrl(icao, now - FLIGHT_INFO_WINDOW_S, now),
+            buildAircraftFlightsUrl(icao, now - FLIGHT_INFO_WINDOW_S, now, baseUrl),
             headers,
             timeoutMs
         );

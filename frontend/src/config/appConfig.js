@@ -7,7 +7,15 @@ const stripTrailingSlash = (url) => (url ? url.trim().replace(/\/+$/, '') : '');
 
 export const PRODUCTION_API_URL = 'https://global-flight-tracker-api.smah0085.workers.dev';
 
-const envApiUrl = stripTrailingSlash(import.meta.env.VITE_API_URL ?? '');
+const env = import.meta.env ?? {};
+const envApiUrl = stripTrailingSlash(env.VITE_API_URL);
+const positive = (value, fallback) => Number(value) > 0 && Number.isFinite(Number(value))
+    ? Number(value) : fallback;
+
+export const FLIGHTS_PATH = '/api/flights';
+export const SEARCH_PATH = '/api/search';
+export const FLIGHT_INFO_PATH = '/api/flight-info';
+export const FLIGHT_TRACK_PATH = '/api/flight-track';
 
 /**
  * Primary API base URL:
@@ -15,14 +23,14 @@ const envApiUrl = stripTrailingSlash(import.meta.env.VITE_API_URL ?? '');
  * - In production builds, defaults to PRODUCTION_API_URL so relative /api never 404s on static hosts.
  * - In local development, stays '' so Vite proxies /api/* -> http://localhost:3001.
  */
-export const API_URL = envApiUrl || (import.meta.env.PROD ? PRODUCTION_API_URL : '');
+export const API_URL = envApiUrl || (env.PROD ? PRODUCTION_API_URL : '');
 
 /**
  * Cloud failover URL used in local dev if localhost:3001 is not running.
  */
-export const FALLBACK_API_URL = PRODUCTION_API_URL;
+export const FALLBACK_API_URL = stripTrailingSlash(env.VITE_FALLBACK_API_URL) || PRODUCTION_API_URL;
 
-export const MAPBOX_TOKEN = (import.meta.env.VITE_MAPBOX_TOKEN ?? '').trim();
+export const MAPBOX_TOKEN = (env.VITE_MAPBOX_TOKEN ?? '').trim();
 
 export const MAP_STYLE = 'mapbox://styles/mapbox/navigation-night-v1';
 export const DEFAULT_CENTER = { lng: 10.0, lat: 50.5 };
@@ -31,14 +39,14 @@ export const DEFAULT_ZOOM = 5;
 export const OVERVIEW_BBOX_THRESHOLD_DEG = 80;
 
 // Polling, timeout & retry constants (single source of truth across UI & API client)
-export const FETCH_INTERVAL_MS = 15_000;
-export const BOUNDS_DEBOUNCE_MS = 650;
-export const SAME_BBOX_FRESH_MS = 8_000;
-export const FLIGHTS_REQUEST_TIMEOUT_MS = 18_000;
-export const SEARCH_REQUEST_TIMEOUT_MS = 10_000;
-export const DETAIL_REQUEST_TIMEOUT_MS = 8_000;
+export const FETCH_INTERVAL_MS = positive(env.VITE_FETCH_INTERVAL_MS, 15_000);
+export const BOUNDS_DEBOUNCE_MS = positive(env.VITE_BOUNDS_DEBOUNCE_MS, 650);
+export const SAME_BBOX_FRESH_MS = positive(env.VITE_SAME_BBOX_FRESH_MS, 8_000);
+export const FLIGHTS_REQUEST_TIMEOUT_MS = positive(env.VITE_FLIGHTS_REQUEST_TIMEOUT_MS, 18_000);
+export const SEARCH_REQUEST_TIMEOUT_MS = positive(env.VITE_SEARCH_REQUEST_TIMEOUT_MS, 10_000);
+export const DETAIL_REQUEST_TIMEOUT_MS = positive(env.VITE_DETAIL_REQUEST_TIMEOUT_MS, 8_000);
 export const MAX_FETCH_RETRIES = 2;
-export const RETRY_BASE_DELAY_MS = 1_500;
+export const RETRY_BASE_DELAY_MS = positive(env.VITE_RETRY_BASE_DELAY_MS, 1_500);
 export const TRANSIENT_TOAST_DURATION_MS = 4_500;
 
 // Dead-reckoning & smooth blending constants
