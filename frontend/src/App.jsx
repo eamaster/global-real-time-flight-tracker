@@ -60,10 +60,9 @@ const App = () => {
     const [flights, setFlights] = useState([]);
     const [status, setStatus] = useState(() => (MAPBOX_TOKEN ? STATUS.IDLE : STATUS.MISSING_TOKEN));
     const [banner, setBanner] = useState(null); // { type: 'error' | 'warning' | 'info', text: string, canRetry?: boolean }
-    const [lastFetch, setLastFetch] = useState(null);
+    const [feedLabel, setFeedLabel] = useState(null);
     const [sourceTimestampSec, setSourceTimestampSec] = useState(null);
     const [coverageMode, setCoverageMode] = useState('local');
-    const [validFlightCount, setValidFlightCount] = useState(0);
     const [selectedAircraft, setSelectedAircraft] = useState(null);
     const [selectedLabel, setSelectedLabel] = useState(null);
     const [isRefreshing, setIsRefreshing] = useState(false);
@@ -123,11 +122,13 @@ const App = () => {
         const qBounds = quantizeBounds(rawBounds);
         const qKey = `${qBounds.lat_min}:${qBounds.lon_min}:${qBounds.lat_max}:${qBounds.lon_max}`;
 
+        // A return pan must cancel a different viewport even when reusing a fresh result.
+        if (inFlightBboxKeyRef.current === qKey) return;
+        if (inFlightBboxKeyRef.current) {
+            abortControllerRef.current?.abort();
+            inFlightBboxKeyRef.current = null;
+        }
         if (!force) {
-            // Avoid aborting an identical quantized viewport request already in flight
-            if (inFlightBboxKeyRef.current === qKey) {
-                return;
-            }
             // Reuse fresh viewport snapshot when minor zoom/pan stays within the same 0.5° grid cell
             const elapsedMs = Date.now() - lastFetchEpochRef.current;
             if (lastFetchedBboxKeyRef.current === qKey && elapsedMs < SAME_BBOX_FRESH_MS) {
@@ -141,9 +142,6 @@ const App = () => {
 
         clearScheduledTimers();
 
-        if (abortControllerRef.current) {
-            abortControllerRef.current.abort();
-        }
         const controller = new AbortController();
         abortControllerRef.current = controller;
         inFlightBboxKeyRef.current = qKey;
@@ -153,6 +151,11 @@ const App = () => {
 
         const path = `${FLIGHTS_PATH}?lat_min=${qBounds.lat_min}&lon_min=${qBounds.lon_min}&lat_max=${qBounds.lat_max}&lon_max=${qBounds.lon_max}`;
 
+        const markCached = () => {
+            if (!hasLiveTrafficRef.current) return;
+            setFeedLabel('Cached');
+            setLiveSnapshot(null);
+        };
         let retryScheduled = false;
 
         try {
@@ -175,6 +178,7 @@ const App = () => {
                 retryTimerRef.current = setTimeout(() => {
                     fetchFlights({ force: true });
                 }, SIMULATED_RETRY_DELAY_MS * retryCountRef.current);
+                markCached();
                 if (flightsRef.current.length === 0 || hasLiveTrafficRef.current) {
                     return;
                 }
@@ -186,7 +190,7 @@ const App = () => {
             setLiveSnapshot(snapshot.isSimulated || snapshot.isStale ? null : snapshot);
             setCoverageMode(snapshot.coverageMode);
             setSourceTimestampSec(snapshot.sourceTimestampSec);
-            setLastFetch(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+            setFeedLabel(snapshot.feedLabel);
             lastFetchedBboxKeyRef.current = qKey;
             lastFetchEpochRef.current = Date.now();
             if (!snapshot.isSimulated) retryCountRef.current = 0;
@@ -201,6 +205,7 @@ const App = () => {
         } catch (err) {
             if (isCallerAbortError(err, controller.signal)) return;
 
+            markCached();
             const timedOut = isTimeoutError(err);
             const shouldAutoRetry = timedOut || !err.httpStatus || err.httpStatus >= 500;
             const canRetryQuietly = shouldAutoRetry && retryCountRef.current < MAX_FETCH_RETRIES;
@@ -281,10 +286,6 @@ const App = () => {
         retryCountRef.current = 0;
         fetchFlights();
     }, [fetchFlights]);
-
-    const handleValidFlightCountChange = useCallback((count) => {
-        setValidFlightCount(count);
-    }, []);
 
     const handleSelectAircraftFromMap = useCallback((icao24, label = null) => {
         setSelectedAircraft(icao24 ? normalizeIcao24(icao24) : null);
@@ -399,8 +400,9 @@ const App = () => {
             {support}
             <TopNav
                 flights={flights}
-                validFlightCount={validFlightCount}
-                lastFetch={lastFetch}
+                validFlightCount={flights.length}
+                feedLabel={feedLabel}
+                sourceTimestampSec={sourceTimestampSec}
                 isRefreshing={isRefreshing}
                 isSearchingGlobal={isSearchingGlobal}
                 selectedAircraft={selectedAircraft}
@@ -446,7 +448,7 @@ const App = () => {
                         </div>
                     )}
 
-                    {coverageMode === 'overview' && validFlightCount > 0 && !banner && (
+                    {coverageMode === 'overview' && flights.length > 0 && !banner && (
                         <div className="status-pill status-pill-corridor">
                             <GlobeIcon size={14} />
                             <span>Global corridor view · Zoom in for full local density</span>
@@ -498,7 +500,6 @@ const App = () => {
                     selectedAircraft={selectedAircraft}
                     onSelectAircraft={handleSelectAircraftFromMap}
                     onBoundsChange={handleBoundsChange}
-                    onValidFlightCountChange={handleValidFlightCountChange}
                     mapActionsRef={mapActionsRef}
                 />
             </main>

@@ -270,49 +270,16 @@ const bboxCenterAndRadiusNm = (minLat, maxLat, minLon, maxLon) => {
     return { centerLat, centerLon, radiusNm, neededNm };
 };
 
-/**
- * Plan quantized adsb.lol query tiles (strictly <= MAX_ADSB_TILES = 3 subrequests):
- * - Local (<= 250nm): 1 quantized point query (0.5° grid, 25nm radius steps)
- * - Regional (above 250nm, within 80° span): 2 bounded circles
- * - Global overview (> 80° span): up to 3 compact 250nm corridor hubs
- * Capping circle radii keeps upstream payloads compact (< 400 KB) and Worker CPU well within 10ms.
- */
+// One circle locally. Larger views sample distinct areas within the shared tile budget.
 const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
     const width = Math.abs(maxLon - minLon);
     const height = Math.abs(maxLat - minLat);
     const centerLat = (minLat + maxLat) / 2;
     const centerLon = (minLon + maxLon) / 2;
 
-    // 1. Wide / Global overview (> 80°): pick up to MAX_ADSB_TILES (3) compact 250nm corridor hubs inside/near bbox
-    if (width > OVERVIEW_BBOX_THRESHOLD_DEG || height > OVERVIEW_BBOX_THRESHOLD_DEG) {
-        const margin = 8;
-        const inView = GLOBAL_MACRO_SECTORS.filter(
-            (s) => s.lat >= (minLat - margin) && s.lat <= (maxLat + margin) &&
-                   s.lon >= (minLon - margin) && s.lon <= (maxLon + margin)
-        );
-        const pool = inView.length > 0 ? inView : GLOBAL_MACRO_SECTORS;
-        const ranked = pool
-            .map((sector) => ({
-                sector,
-                distNm: greatCircleDistanceNm(centerLat, centerLon, sector.lat, sector.lon),
-            }))
-            .sort((a, b) => a.distNm - b.distNm)
-            .slice(0, MAX_ADSB_TILES);
-
-        return {
-            mode: 'overview',
-            tiles: ranked.map(({ sector }) => ({
-                key: `macro:${sector.id}`,
-                lat: sector.lat,
-                lon: sector.lon,
-                radiusNm: sector.radiusNm,
-            })),
-        };
-    }
-
-    // 2. Local viewport (neededNm <= 250nm): 1 tight circle
+    const overview = Math.max(width, height) > OVERVIEW_BBOX_THRESHOLD_DEG;
     const single = bboxCenterAndRadiusNm(minLat, maxLat, minLon, maxLon);
-    if (single.neededNm <= ADSB_LOL_MAX_RADIUS_NM) {
+    if (!overview && single.neededNm <= ADSB_LOL_MAX_RADIUS_NM) {
         const qLat = Math.round(single.centerLat * 2) / 2;
         const qLon = Math.round(single.centerLon * 2) / 2;
         const bufferedRadius = Math.min(ADSB_LOL_MAX_RADIUS_NM, single.neededNm + 25);
@@ -328,55 +295,33 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
         };
     }
 
-    // 3. Regional viewports (>250nm, <=80° span): align to curated macro hubs inside bbox when present
-    // so regional pans and global overview share the exact same Edge Cache tile keys.
-    const regionalHubs = GLOBAL_MACRO_SECTORS
-        .filter((s) => s.lat >= minLat && s.lat <= maxLat && s.lon >= minLon && s.lon <= maxLon)
-        .map((sector) => ({
-            sector,
-            distNm: greatCircleDistanceNm(centerLat, centerLon, sector.lat, sector.lon),
-        }))
-        .sort((a, b) => a.distNm - b.distNm)
-        .slice(0, MAX_ADSB_TILES);
-
-    if (regionalHubs.length > 0) {
-        return {
-            mode: 'regional',
-            tiles: regionalHubs.map(({ sector }) => ({
-                key: `macro:${sector.id}`,
-                lat: sector.lat,
-                lon: sector.lon,
-                radiusNm: sector.radiusNm,
-            })),
-        };
+    // Prefer reusable hub keys. Fill uncovered space along the physically longer axis
+    // when the view has too few hubs, including areas outside the curated corridors.
+    const distance = (a, b) => greatCircleDistanceNm(a.lat, a.lon, b.lat, b.lon);
+    const center = { lat: centerLat, lon: centerLon };
+    const hubs = GLOBAL_MACRO_SECTORS
+        .filter(s => s.lat >= minLat && s.lat <= maxLat && s.lon >= minLon && s.lon <= maxLon)
+        .sort((a, b) => distance(center, a) - distance(center, b));
+    const tiles = [];
+    const horizontal = width * Math.cos(centerLat * Math.PI / 180) >= height;
+    const candidates = Array.from({ length: MAX_ADSB_TILES }, (_, index) => {
+        const fraction = (index + 0.5) / MAX_ADSB_TILES;
+        const lat = Math.round(horizontal ? centerLat : minLat + height * fraction);
+        const lon = Math.round(horizontal ? minLon + width * fraction : centerLon);
+        return { key: `reg:${lat}:${lon}:${ADSB_LOL_MAX_RADIUS_NM}`, lat, lon, radiusNm: ADSB_LOL_MAX_RADIUS_NM };
+    });
+    for (const sector of hubs) {
+        if (tiles.length === MAX_ADSB_TILES) break;
+        tiles.push({ key: `macro:${sector.id}`, lat: sector.lat, lon: sector.lon, radiusNm: sector.radiusNm });
     }
-
-    // Fallback for regions without curated hubs: sample two 4°-quantized bounded circles.
-    const splitHorizontally = width >= height;
-    const halves = splitHorizontally
-        ? [
-            { lat: centerLat, lon: minLon + width * 0.27 },
-            { lat: centerLat, lon: minLon + width * 0.73 },
-        ]
-        : [
-            { lat: minLat + height * 0.27, lon: centerLon },
-            { lat: minLat + height * 0.73, lon: centerLon },
-        ];
-
-    const continentalRadius = ADSB_LOL_MAX_RADIUS_NM;
-    return {
-        mode: 'regional',
-        tiles: halves.slice(0, 2).map((pt) => {
-            const qLat = Math.max(-84, Math.min(84, Math.round(pt.lat / 4) * 4));
-            const qLon = Math.max(-180, Math.min(180, Math.round(pt.lon / 4) * 4));
-            return {
-                key: `reg:${qLat}:${qLon}:${continentalRadius}`,
-                lat: qLat,
-                lon: qLon,
-                radiusNm: continentalRadius,
-            };
-        }),
-    };
+    if (tiles.length && tiles.length < MAX_ADSB_TILES) {
+        candidates.sort((a, b) => distance(tiles[0], b) - distance(tiles[0], a));
+    }
+    for (const candidate of candidates) {
+        if (tiles.length === MAX_ADSB_TILES) break;
+        if (tiles.every(tile => distance(tile, candidate) >= tile.radiusNm / 2)) tiles.push(candidate);
+    }
+    return { mode: overview ? 'overview' : 'regional', tiles };
 };
 
 const findCoveringMacroSector = (minLat, maxLat, minLon, maxLon) => {
@@ -494,7 +439,7 @@ const adsbLolToFlightObject = (ac, now = Math.floor(Date.now() / 1000)) => {
  * Deduplicate flights by normalized ICAO24 (preferring fresher position timestamps)
  * and cap total count cleanly when zoomed far out.
  */
-const dedupeAndLimitFlights = (flights, maxCount = MAX_RETURNED_FLIGHTS) => {
+const newestByIcao = (flights) => {
     const byIcao = new Map();
     for (const f of flights) {
         if (!f || !f.icao24) continue;
@@ -504,17 +449,36 @@ const dedupeAndLimitFlights = (flights, maxCount = MAX_RETURNED_FLIGHTS) => {
         }
     }
 
-    const unique = Array.from(byIcao.values());
+    return byIcao;
+};
+
+const dedupeAndLimitFlights = (flights, maxCount = MAX_RETURNED_FLIGHTS) => {
+    const unique = Array.from(newestByIcao(flights).values());
     if (unique.length <= maxCount) return unique;
 
     // Prioritize flights with known callsigns & higher cruise altitudes so wide views look natural
-    unique.sort((a, b) => {
-        const aHasCallsign = a.callsign ? 1 : 0;
-        const bHasCallsign = b.callsign ? 1 : 0;
-        if (bHasCallsign !== aHasCallsign) return bHasCallsign - aHasCallsign;
-        return (b.baro_altitude ?? 0) - (a.baro_altitude ?? 0);
-    });
-    return unique.slice(0, maxCount);
+    return unique.sort(compareFlightPriority).slice(0, maxCount);
+};
+
+const compareFlightPriority = (a, b) => {
+    return Number(Boolean(b.callsign)) - Number(Boolean(a.callsign)) ||
+        (b.baro_altitude ?? 0) - (a.baro_altitude ?? 0);
+};
+
+// Share the payload budget across regions, letting busy regions use spare slots.
+const sampleTiles = (groups) => {
+    if (groups.length === 1) return dedupeAndLimitFlights(groups[0]);
+    const newest = newestByIcao(groups.flat());
+    if (newest.size <= MAX_RETURNED_FLIGHTS) return [...newest.values()];
+    const ranked = groups.map(group => group.filter(f => newest.get(f.icao24) === f).sort(compareFlightPriority));
+    const result = [];
+    for (let index = 0; result.length < MAX_RETURNED_FLIGHTS; index++) {
+        for (const region of ranked) {
+            if (region[index]) result.push(region[index]);
+            if (result.length === MAX_RETURNED_FLIGHTS) break;
+        }
+    }
+    return result;
 };
 
 const MAX_TRACK_WAYPOINTS = 350;
@@ -633,7 +597,7 @@ const parseAdsbTraceToTrack = (icao24, fullPayload, recentPayload = null) => {
 /**
  * Build a flights API payload from adsb.lol aircraft array(s) filtered to the requested bbox.
  */
-const buildAdsbLolResponse = (aircraft, minLat, maxLat, minLon, maxLon, extraMeta = {}) => {
+const buildAdsbLolResponse = (tiles, minLat, maxLat, minLon, maxLon, extraMeta = {}) => {
     const now = Math.floor(Date.now() / 1000);
     // Fast pre-filter before full object allocation to keep Worker CPU < 3ms on dense sectors
     const isAirborneInBbox = (ac) => {
@@ -647,13 +611,13 @@ const buildAdsbLolResponse = (aircraft, minLat, maxLat, minLon, maxLon, extraMet
             lon >= minLon && lon <= maxLon;
     };
 
-    const transformed = (aircraft || [])
-        .filter(isAirborneInBbox)
-        .map((ac) => adsbLolToFlightObject(ac, now))
-        .filter(Boolean);
-
-    const { flights: validFlights } = filterFlightObjects(transformed, now);
-    const flights = dedupeAndLimitFlights(validFlights, MAX_RETURNED_FLIGHTS);
+    // seen_pos is relative to the provider sample, never the time of a cache read.
+    const groups = tiles.map(tile => {
+        const transformed = tile.aircraft.filter(isAirborneInBbox)
+            .map(ac => adsbLolToFlightObject(ac, tile.timestamp));
+        return filterFlightObjects(transformed, now).flights;
+    });
+    const flights = sampleTiles(groups);
 
     return {
         flights,

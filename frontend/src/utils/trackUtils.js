@@ -1,4 +1,4 @@
-import { OVERVIEW_BBOX_THRESHOLD_DEG } from '../config/appConfig.js';
+import { MAX_EXTRAPOLATION_SECONDS, OVERVIEW_BBOX_THRESHOLD_DEG } from '../config/appConfig.js';
 
 /**
  * Flight kinematics, spherical dead-reckoning, trail management, and telemetry formatters.
@@ -440,24 +440,33 @@ export function normalizeFlightTelemetry(flight) {
     return { ...flight, icao24 };
 }
 
+// Replaying a cached observation must not restart its prediction window.
+export function positionAgeSeconds(flight, sourceTimestampSec, nowMs) {
+    const observed = Number.isFinite(flight.time_position) ? flight.time_position : sourceTimestampSec;
+    if (!Number.isFinite(observed)) return 0;
+    return Math.max(0, Math.min(MAX_EXTRAPOLATION_SECONDS, nowMs / 1000 - observed));
+}
+
 export function readFlightSnapshot(data, bounds) {
     if (!Array.isArray(data?.flights)) throw new Error('Invalid flight response');
     const isSimulated = data.isSimulated ?? Boolean(data._fallback);
     const { lat_min, lat_max, lon_min, lon_max } = bounds;
     const overview = Math.max(Math.abs(lat_max - lat_min), Math.abs(lon_max - lon_min))
         > OVERVIEW_BBOX_THRESHOLD_DEG;
-    let warning = null;
-    if (isSimulated) {
-        warning = data._message || 'Live ADS-B feeds temporarily unreachable. Showing simulated flights.';
-    } else if (data._stale) {
-        warning = 'Live ADS-B feeds are degraded. Showing recently received aircraft positions.';
-    }
+    const meta = data._meta;
+    const mixed = data._stale && meta?.tilesSucceeded > 0;
+    const feedLabel = isSimulated ? 'Simulated'
+        : mixed ? 'Live + cached'
+        : data._stale ? 'Cached'
+        : meta?.partial || meta?.tilesSucceeded < meta?.tilesQueried ? 'Partial'
+        : null;
     return {
         flights: data.flights.map(normalizeFlightTelemetry).filter(Boolean),
         coverageMode: data._meta?.coverageMode || (overview ? 'overview' : 'local'),
         sourceTimestampSec: data._meta?.sourceTimestamp ?? Math.floor(Date.now() / 1000),
         isSimulated,
         isStale: Boolean(data._stale),
-        warning,
+        feedLabel,
+        warning: isSimulated ? data._message || 'Live data unavailable. Showing simulated flights.' : null,
     };
 }

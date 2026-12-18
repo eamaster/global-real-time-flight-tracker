@@ -79,6 +79,10 @@
   margin-top: 2px;
 }
 
+.brand-subtitle.feed-status {
+  color: var(--accent-gold);
+}
+
 .live-dot {
   width: 6px;
   height: 6px;
@@ -643,7 +647,6 @@
 }
 
 @media (max-width: 480px) {
-  .brand-subtitle,
   .pill-unit {
     display: none;
   }
