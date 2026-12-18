@@ -183,7 +183,14 @@ test('flight snapshots validate telemetry and preserve live and simulated feed s
     assert.equal(live.warning, null);
     assert.equal(readFlightSnapshot({ ...data, source: 'adsb.fi' }, bounds).isSimulated, false);
     assert.equal(readFlightSnapshot({ ...data, source: 'adsb.fi' }, bounds).warning, null);
-    assert.match(readFlightSnapshot({ ...data, _stale: true }, bounds).warning, /recently received/);
+    const cached = readFlightSnapshot({ ...data, _stale: true }, bounds);
+    assert.equal(cached.warning, null);
+    assert.equal(cached.feedLabel, 'Cached');
+    assert.equal(cached.isStale, true);
+    assert.equal(live.feedLabel, null);
+    const partial = { ...data, _meta: { tilesQueried: 2, tilesSucceeded: 1 } };
+    assert.equal(readFlightSnapshot(partial, bounds).feedLabel, 'Partial');
+    assert.equal(readFlightSnapshot({ ...partial, _stale: true }, bounds).feedLabel, 'Live + cached');
     assert.match(readFlightSnapshot({ ...data, isSimulated: true }, bounds).warning, /simulated/);
     assert.equal(readFlightSnapshot({ flights: [], _fallback: true }, bounds).isSimulated, true);
     assert.throws(() => readFlightSnapshot({}, bounds), /Invalid flight response/);
@@ -204,4 +211,13 @@ test('offline storage keeps the last live snapshot when stale data, simulation, 
     saveOfflineSnapshot({ ...live, sourceTimestampSec: 125, isSimulated: true });
     saveOfflineSnapshot({ ...live, sourceTimestampSec: 126, flights: [] });
     assert.deepEqual(loadOfflineSnapshot(), live);
+});
+
+test('replayed samples use actual elapsed time and stop at the projection limit', async () => {
+    const { positionAgeSeconds } = await import('../src/utils/trackUtils.js');
+    const { MAX_EXTRAPOLATION_SECONDS } = await import('../src/config/appConfig.js');
+    assert.equal(positionAgeSeconds({ time_position: 95 }, 99, 100000), 5);
+    assert.equal(positionAgeSeconds({}, 99, 100000), 1);
+    assert.equal(positionAgeSeconds({ time_position: 110 }, 99, 100000), 0);
+    assert.equal(positionAgeSeconds({ time_position: 95 }, 99, 900000), MAX_EXTRAPOLATION_SECONDS);
 });

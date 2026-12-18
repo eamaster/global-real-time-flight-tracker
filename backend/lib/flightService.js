@@ -21,7 +21,7 @@ const {
     INFO_CACHE_HIT_TTL_MS, INFO_CACHE_MISS_TTL_MS, TRACK_CACHE_HIT_TTL_MS, TRACK_CACHE_EMPTY_TTL_MS,
     CIRCUIT_BREAKER_COOLDOWN_MS, ADSB_RATE_LIMIT_COOLDOWN_MS, ADSB_MAX_RETRY_AFTER_MS,
     ADSB_BLOCKED_COOLDOWN_MS, DEFAULT_ADSB_TIMEOUT_MS, ADSB_PRIMARY_ATTEMPT_RATIO,
-    MAX_TILED_FETCH_BUDGET_MS, SUFFICIENT_REGIONAL_AIRCRAFT, EDGE_TILE_STALE_TTL_S,
+    MAX_TILED_FETCH_BUDGET_MS, EDGE_TILE_STALE_TTL_S,
     KV_TILE_TTL_S, KV_WRITE_INTERVAL_MS, KV_MAX_AIRCRAFT_PER_TILE,
     DEFAULT_DIAGNOSTICS_TIMEOUT_MS, MIN_REMAINING_BUDGET_MS,
 } = require('./config');
@@ -449,39 +449,35 @@ function createFlightService(options = {}) {
         }
     };
 
-    /**
-     * Fetch one quantized ADS-B tile in provider priority order (adsb.lol -> adsb.fi v3)
-     * with RAM cache, persistent edge/KV fresh+stale fallback, and per-provider cooldowns.
-     */
+    // A cache promotion must not restart the freshness or stale grace period.
+    const restoreTile = async (key) => {
+        const snapshot = await readPersistedTile(key);
+        if (!Number.isFinite(snapshot?.timestamp) || !Number.isFinite(snapshot.cachedAt)) return null;
+        const age = Math.max(0, Date.now() - Math.min(snapshot.cachedAt, snapshot.timestamp * 1000));
+        const remaining = config.tileCacheTtlMs - age;
+        if (remaining + config.staleGraceTtlMs <= 0) return null;
+        if (remaining > 0) tileCache.set(key, snapshot, remaining);
+        return { snapshot, fresh: remaining > 0 };
+    };
+
     const fetchAdsbTile = async (tile, ctx = null, budgetMs = adsbTimeoutMs) => {
         const cached = tileCache.get(tile.key);
         if (cached) return { ...cached, issues: [] };
 
         return coalesce(`tile:${tile.key}`, async () => {
+            const deadlineAt = Date.now() + Math.min(adsbTimeoutMs, budgetMs);
             const tileIssues = [];
-            let persistedStale = null;
-            let prevKvWrittenAt = 0;
-
-            const persisted = await readPersistedTile(tile.key);
-            if (persisted) {
-                prevKvWrittenAt = Number(persisted.kvWrittenAt) || 0;
-                const ageMs = Number.isFinite(persisted.cachedAt)
-                    ? Math.max(0, Date.now() - persisted.cachedAt)
-                    : Infinity;
-                if (ageMs <= config.tileCacheTtlMs) {
-                    tileCache.set(tile.key, persisted, config.tileCacheTtlMs);
-                    return { ...persisted, issues: tileIssues };
-                }
-                persistedStale = persisted;
-            }
+            const restored = await restoreTile(tile.key);
+            if (restored?.fresh) return { ...restored.snapshot, issues: tileIssues };
+            const persistedStale = restored?.snapshot;
+            const prevKvWrittenAt = Number(persistedStale?.kvWrittenAt) || 0;
 
             const orderedProviders = [
                 ...adsbProviders.filter((p) => !isProviderCoolingDown(p.id)),
                 ...adsbProviders.filter((p) => isProviderCoolingDown(p.id)),
             ];
 
-            const effectiveBudget = Math.max(MIN_REQUEST_TIMEOUT_MS, Math.min(adsbTimeoutMs, budgetMs));
-            const deadlineAt = Date.now() + effectiveBudget;
+            const effectiveBudget = deadlineAt - Date.now();
 
             for (let i = 0; i < orderedProviders.length; i++) {
                 const provider = orderedProviders[i];
@@ -559,15 +555,8 @@ function createFlightService(options = {}) {
         const macroKey = `macro:${covering.id}`;
         const ramFresh = tileCache.get(macroKey);
         if (ramFresh) return { snapshot: ramFresh, fresh: true };
-        const persisted = await readPersistedTile(macroKey);
-        if (persisted) {
-            const ageMs = Number.isFinite(persisted.cachedAt) ? Math.max(0, Date.now() - persisted.cachedAt) : Infinity;
-            if (ageMs <= config.tileCacheTtlMs) {
-                tileCache.set(macroKey, persisted, config.tileCacheTtlMs);
-                return { snapshot: persisted, fresh: true };
-            }
-            return { snapshot: persisted, fresh: false };
-        }
+        const restored = await restoreTile(macroKey);
+        if (restored) return restored;
         const ramStale = tileCache.getStale(macroKey);
         return ramStale ? { snapshot: ramStale, fresh: false } : null;
     };
@@ -592,20 +581,9 @@ function createFlightService(options = {}) {
         if (!tiles.length) {
             for (const tile of plan.tiles) {
                 const remainingMs = tiledDeadlineAt - Date.now();
-                const freshAircraftCount = tiles.reduce(
-                    (sum, t) => sum + (!t.stale && Array.isArray(t.aircraft) ? t.aircraft.length : 0),
-                    0
-                );
-                // Once a dense regional tile already supplied abundant live traffic, avoid burning extra upstream quota unless warm
-                if (plan.mode === 'regional' && freshAircraftCount >= SUFFICIENT_REGIONAL_AIRCRAFT && !tileCache.get(tile.key)) {
-                    break;
-                }
-                if (freshAircraftCount > 0 && remainingMs < 2_500) {
-                    break;
-                }
-                if (remainingMs < MIN_REQUEST_TIMEOUT_MS) {
-                    break;
-                }
+                // A busy tile says nothing about the other side of the viewport.
+                // Still consume warm hits if the first provider exhausted the budget.
+                if (remainingMs < MIN_REMAINING_BUDGET_MS && !tileCache.get(tile.key)) continue;
                 try {
                     const value = await fetchAdsbTile(tile, ctx, remainingMs);
                     tiles.push(value);
@@ -628,11 +606,12 @@ function createFlightService(options = {}) {
         if (!tiles.length) return null;
 
         const data = flightUtils.buildAdsbLolResponse(
-            tiles.flatMap((tile) => tile.aircraft), minLat, maxLat, minLon, maxLon,
+            tiles, minLat, maxLat, minLon, maxLon,
             { coverageMode: plan.mode }
         );
         data._meta.sourceTimestamp = Math.min(...tiles.map((tile) => tile.timestamp));
         data._meta.tilesQueried = plan.tiles.length;
+        data._meta.partial = tiles.length < plan.tiles.length;
         data._meta.tilesSucceeded = tiles.filter((tile) => !tile.stale).length;
         const primarySource = tiles.find((tile) => !tile.stale)?.source || tiles[0]?.source || 'adsb.lol';
         return flightPayload(data, primarySource, issues, tiles.some((tile) => tile.stale));
@@ -706,7 +685,12 @@ function createFlightService(options = {}) {
                         staleTiles = data;
                         continue;
                     }
-                    if (!data._stale) bboxCache.set(qKey, data, config.bboxCacheTtlMs);
+                    if (!data._stale && !data._meta.partial) {
+                        const remaining = data._meta.tilesSucceeded
+                            ? config.tileCacheTtlMs - Math.max(0, Date.now() - data._meta.sourceTimestamp * 1000)
+                            : config.bboxCacheTtlMs;
+                        if (remaining > 0) bboxCache.set(qKey, data, Math.min(remaining, config.bboxCacheTtlMs));
+                    }
                     return { status: 200, body: data, cacheHit: false };
                 } catch (error) {
                     issues.push(upstreamIssue(source, 'states', error));

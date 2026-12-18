@@ -174,6 +174,12 @@ The flight response uses the same envelope for live, stale, and simulated data. 
 is displaying. `upstreamFailures` lists provider names, phases, HTTP statuses, and
 reason codes. A valid empty live response remains empty.
 
+Wide views sample up to two regions sequentially and share the aircraft limit across
+them. The header shows **Partial** for missing regions, **Live + cached** for mixed
+samples and **Cached** when only saved observations are available. The clock shows
+the oldest sample time. Refresh continues automatically. Simulated data remains
+explicitly labelled. Zoom in for local coverage.
+
 Run a local Worker from the repository root. Put optional OpenSky credentials in
 `backend/.dev.vars` using the names in `backend/.env.example`.
 

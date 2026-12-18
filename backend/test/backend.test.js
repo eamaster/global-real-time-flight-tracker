@@ -714,3 +714,80 @@ test('Workers KV persists tiles across isolates with write throttling, passes op
     assert.equal(nyRes.body.flights.length, 1);
     assert.equal(nyRes.body.flights[0].icao24, 'aabbef');
 });
+
+const europe = { lat_min: '38', lon_min: '-8', lat_max: '60', lon_max: '28' };
+const samplePlane = { hex: 'abc123', lat: 50, lon: 4, alt_baro: 33000, gs: 400, seen_pos: 3 };
+
+test('a dense first region cannot crowd out the second, even at the payload cap', async () => {
+    const dense = Array.from({ length: flightUtils.MAX_RETURNED_FLIGHTS }, (_, i) => ({
+        ...samplePlane, flight: 'DENSE', hex: (0x400000 + i).toString(16),
+    }));
+    let calls = 0;
+    const service = createFlightService({
+        preferAdsbPrimary: true,
+        fetchImpl: async () => Response.json({ ac: ++calls === 1 ? dense : [{ ...samplePlane, lon: 21, lat: 44 }] }),
+    });
+    const [first, second] = await Promise.all([service.getFlights(europe), service.getFlights(europe)]);
+    assert.equal(first.body.flights.length, flightUtils.MAX_RETURNED_FLIGHTS);
+    assert.ok(second.body.flights.some(f => f.longitude === 21));
+    assert.equal(first.body._meta.tilesSucceeded, 2);
+    assert.equal(calls, 2);
+});
+
+test('one-hub and hub-free views fill the remaining geographic budget without duplicate keys', () => {
+    for (const bounds of [[46, 54, 4, 16], [-15, 15, -150, -60]]) {
+        const { tiles } = flightUtils.computeAdsbQueryTiles(...bounds);
+        assert.equal(new Set(tiles.map(t => t.key)).size, flightUtils.MAX_ADSB_TILES);
+        assert.ok(tiles.every(t => t.lat >= bounds[0] && t.lat <= bounds[1] && t.lon >= bounds[2] && t.lon <= bounds[3]));
+    }
+});
+
+test('mixed tiles preserve individual sample ages and choose the newest duplicate', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const service = createFlightService({
+        preferAdsbPrimary: true, adsbFiBase: '',
+        kvStore: { get: async key => key.endsWith('eu-east') ? {
+            aircraft: [{ ...samplePlane, lon: 21 }, { ...samplePlane, hex: 'adda12', lon: 22 }],
+            cachedAt: (now - 45) * 1000, timestamp: now - 45, source: 'adsb.lol',
+        } : null, put: async () => {} },
+        fetchImpl: async url => url.includes('/lat/50.5000/')
+            ? Response.json({ now, ac: [samplePlane] }) : new Response(null, { status: 503 }),
+    });
+    const { body } = await service.getFlights(europe);
+    assert.equal(body._stale, true);
+    assert.equal(body._meta.tilesSucceeded, 1);
+    assert.equal(body.flights.length, 2);
+    assert.equal(body.flights.find(f => f.icao24 === 'abc123').longitude, 4);
+    assert.equal(body.flights.find(f => f.icao24 === 'adda12').time_position, now - 48);
+});
+
+test('persisted tiles outside stale grace do not return as current observations', async () => {
+    const old = Date.now() - 600000;
+    const service = createFlightService({
+        preferAdsbPrimary: true, adsbFiBase: '',
+        kvStore: { get: async () => ({ aircraft: [samplePlane], cachedAt: old, timestamp: Math.floor(old / 1000) }) },
+        fetchImpl: async () => new Response(null, { status: 503 }),
+    });
+    const { body } = await service.getFlights(regressionBbox);
+    assert.equal(body.isSimulated, true);
+    assert.ok(!body.flights.some(f => f.icao24 === samplePlane.hex));
+});
+
+test('a missing region is marked partial and retried without reloading the warm region', async () => {
+    let calls = 0;
+    const service = createFlightService({
+        preferAdsbPrimary: true, adsbFiBase: '',
+        fetchImpl: async () => {
+            calls++;
+            if (calls === 2) return new Response(null, { status: 503 });
+            return Response.json({ ac: [samplePlane] });
+        },
+    });
+    const partial = await service.getFlights(europe);
+    assert.equal(partial.body._meta.partial, true);
+    assert.equal(partial.body._stale, false);
+    const recovered = await service.getFlights(europe);
+    assert.equal(recovered.body._meta.partial, false);
+    assert.equal(recovered.body._meta.tilesSucceeded, 2);
+    assert.equal(calls, 3);
+});

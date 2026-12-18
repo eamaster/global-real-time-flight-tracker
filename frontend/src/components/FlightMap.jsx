@@ -28,6 +28,7 @@ import {
     MIN_TRAIL_SEGMENT_DEGREES,
     resolveFlightTrack,
     extrapolatePosition,
+    positionAgeSeconds,
     trackToSymbolRotation,
     wrapLongitude,
     shortestAngleDelta,
@@ -46,7 +47,6 @@ const FlightMap = ({
     selectedAircraft,
     onSelectAircraft,
     onBoundsChange,
-    onValidFlightCountChange,
     mapActionsRef,
 }) => {
     const mapContainer = useRef(null);
@@ -76,10 +76,6 @@ const FlightMap = ({
     onSelectAircraftRef.current = onSelectAircraft;
 
     validFlightsRef.current = flights;
-
-    useEffect(() => {
-        onValidFlightCountChange?.(flights.length);
-    }, [flights.length, onValidFlightCountChange]);
 
     useEffect(() => {
         recordFlightPositions(flightPositionHistory.current, flights);
@@ -540,10 +536,6 @@ const FlightMap = ({
         }
 
         const nowMs = Date.now();
-        const refServerSec = Number.isFinite(sourceTimestampSec)
-            ? sourceTimestampSec
-            : Math.floor(nowMs / 1000);
-
         const nextStates = new Map();
 
         for (const flight of flights) {
@@ -555,9 +547,7 @@ const FlightMap = ({
             const velocityMps = Number.isFinite(flight.velocity) ? flight.velocity : 0;
             const trackRate = Number.isFinite(flight.track_rate) ? flight.track_rate : 0;
 
-            const posAgeSec = Number.isFinite(flight.time_position)
-                ? Math.max(0, Math.min(10, refServerSec - flight.time_position))
-                : 0;
+            const posAgeSec = positionAgeSeconds(flight, sourceTimestampSec, nowMs);
             const baseEpochMs = nowMs - posAgeSec * 1000;
 
             let offsetLat = 0;
@@ -650,16 +640,20 @@ const FlightMap = ({
     useEffect(() => {
         if (!isMapLoaded || !map.current) return;
 
+        let settledStates = null;
         const renderTick = () => {
             if (document.visibilityState === 'hidden') return;
-            if (!map.current?.getSource('flights')) return;
-            if (kinematicStatesRef.current.size === 0) return;
+            const states = kinematicStatesRef.current;
+            if (states === settledStates || !states.size || !map.current?.getSource('flights')) return;
 
+            let settled = true;
             const nowMs = Date.now();
             const features = [];
             const activeIcao = selectedFlightIcao.current;
 
-            kinematicStatesRef.current.forEach((state, icao) => {
+            states.forEach((state, icao) => {
+                if (nowMs - state.baseEpochMs < MAX_EXTRAPOLATION_SECONDS * 1000 ||
+                    nowMs - state.blendStartMs < CORRECTION_BLEND_MS) settled = false;
                 const pos = evaluateKinematicState(state, nowMs);
                 const rotation = trackToSymbolRotation(pos.track);
 
@@ -697,6 +691,8 @@ const FlightMap = ({
                 }
             });
 
+            // Publish the final frame once. A new poll replaces the state map.
+            if (settled) settledStates = states;
             map.current.getSource('flights').setData({
                 type: 'FeatureCollection',
                 features,

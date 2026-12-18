@@ -14,7 +14,8 @@ import { formatAltitudeShort, formatSpeed } from '../utils/trackUtils';
 const TopNav = ({
     flights,
     validFlightCount,
-    lastFetch,
+    feedLabel,
+    sourceTimestampSec,
     isRefreshing,
     isSearchingGlobal,
     selectedAircraft,
@@ -26,6 +27,10 @@ const TopNav = ({
     onRefresh,
     onResetView,
 }) => {
+    const sampleTime = useMemo(() => Number.isFinite(sourceTimestampSec)
+        ? new Date(sourceTimestampSec * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        : null, [sourceTimestampSec]);
+    const feedDescription = feedLabel && sampleTime ? `${feedLabel} · Sampled at ${sampleTime}` : feedLabel;
     const [query, setQuery] = useState('');
     const [isDropdownOpen, setIsDropdownOpen] = useState(false);
     const [activeIndex, setActiveIndex] = useState(-1);
@@ -162,14 +167,15 @@ const TopNav = ({
                     className="brand-button"
                     onClick={onResetView}
                     title="Reset map to default view"
-                    aria-label="Global Flight Tracker — Reset map view"
+                    aria-label={`Global Flight Tracker — Reset map view${feedDescription ? ' · ' + feedDescription : ''}`}
                 >
                     <img className="brand-icon" src={BRAND_ICON_URL} alt="" />
                     <span className="brand-text-group">
                         <span className="brand-title">Global Flight Tracker</span>
-                        <span className="brand-subtitle">
-                            <span className="live-dot" aria-hidden="true" />
-                            Real-Time ADS-B
+                        <span className={feedLabel ? 'brand-subtitle feed-status' : 'brand-subtitle'}
+                            title={feedDescription || undefined}>
+                            {!feedLabel && <span className="live-dot" aria-hidden="true" />}
+                            {feedLabel || 'Real-Time ADS-B'}
                         </span>
                     </span>
                 </button>
@@ -339,10 +345,10 @@ const TopNav = ({
                         </span>
                     </div>
 
-                    {lastFetch && (
-                        <div className="telemetry-pill pill-updated" title={`Last updated at ${lastFetch}`}>
+                    {sampleTime && (
+                        <div className="telemetry-pill pill-updated" title={`Oldest feed sample at ${sampleTime}`}>
                             <ClockIcon size={13} />
-                            <span>{lastFetch}</span>
+                            <span>{sampleTime}</span>
                         </div>
                     )}
 
