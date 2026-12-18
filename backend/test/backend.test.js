@@ -937,6 +937,6 @@ test('key is scoped to official API, metered on lookup and never spent on diagno
     for (const [url, init] of calls) {
         const trusted = new URL(url).hostname === 'api.adsb.lol';
         assert.equal(init.headers['x-api-key'], trusted ? 'fixture' : undefined);
-        if (trusted) assert.equal(init.redirect, 'error');
+        if (trusted) assert.equal(init.redirect, 'manual');
     }
 });
