@@ -16,8 +16,8 @@ const INFO_CACHE_MISS_TTL_MS = 180_000;       // 3 minutes
 const TRACK_CACHE_HIT_TTL_MS = 45_000;        // 45 seconds so recent trail points stay fresh
 const TRACK_CACHE_EMPTY_TTL_MS = 20_000;      // 20 seconds
 const CIRCUIT_BREAKER_COOLDOWN_MS = 60_000;   // 1 minute cooldown when OpenSky fails from edge POPs
-const ADSB_RATE_LIMIT_COOLDOWN_MS = 2_000;    // 2 seconds backoff per provider (shorter than frontend retry window)
-const ADSB_MAX_RETRY_AFTER_MS = 30_000;       // Cap Retry-After so a single shared-IP 429 never locks an isolate
+const ADSB_RATE_LIMIT_COOLDOWN_MS = CIRCUIT_BREAKER_COOLDOWN_MS;
+const ADSB_FI_INTERVAL_MS = 1_000; // Public point API allows one request per second.
 const ADSB_BLOCKED_COOLDOWN_MS = 120_000;     // 2 minutes backoff per provider if HTTP 403 occurs
 const DIAGNOSTICS_CACHE_TTL_MS = 30_000;      // Avoid burning upstream quota on repeated health probes
 
@@ -76,12 +76,11 @@ const GLOBAL_AVIATION_HUBS = GLOBAL_MACRO_SECTORS;
 const LOCAL_PORT = 3001;
 const TOKEN_REFRESH_BUFFER_MS = 60_000;
 const TOKEN_DEFAULT_LIFETIME_SECONDS = 1800;
-const SIMULATED_FLIGHT_COUNT = 20;
 const MIN_REQUEST_TIMEOUT_MS = 50;
 const PRODUCTION_API_BASE = 'https://global-flight-tracker-api.smah0085.workers.dev';
 const DIAGNOSTICS_TILE = { lat: 51, lon: 10, radiusNm: 25 };
 const OVERVIEW_FALLBACK_SPAN_DEG = 4;
-const VALID_FLIGHT_SOURCES = ['opensky', 'adsb.lol', 'adsb.fi', 'simulation'];
+const VALID_FLIGHT_SOURCES = ['opensky', 'adsb.lol', 'adsb.fi', 'unavailable'];
 const PARTIAL_FLIGHTS_CACHE_POLICY = 'public, max-age=5, s-maxage=8';
 const CACHE_POLICY = {
     '/api/flights': 'public, max-age=10, s-maxage=15, stale-while-revalidate=30',
@@ -101,9 +100,7 @@ function readConfig(env = {}, { worker = false } = {}) {
         apiBase: base(env.API_BASE, PRODUCTION_API_BASE),
         adsbBase: base(env.ADSB_API_BASE, ADSB_LOL_BASE),
         adsbApiKey: env.ADSB_LOL_API_KEY?.trim() || null,
-        adsbFiBase: env.ADSB_FI_API_BASE !== undefined
-            ? (env.ADSB_FI_API_BASE.trim() ? base(env.ADSB_FI_API_BASE, ADSB_FI_BASE) : '')
-            : (worker ? '' : ADSB_FI_BASE),
+        adsbFiBase: env.ADSB_FI_API_BASE?.trim() === '' ? '' : base(env.ADSB_FI_API_BASE, ADSB_FI_BASE),
         adsbTraceBase: base(env.ADSB_TRACE_BASE, ADSB_TRACE_BASE),
         openSkyBase: base(env.OPENSKY_API_BASE, OPENSKY_API_BASE),
         openSkyAuthUrl: base(env.OPENSKY_AUTH_URL, OPENSKY_AUTH_URL),
@@ -138,7 +135,7 @@ const ANALYSIS_LIMITS = {
 module.exports = {
     DEFAULT_AI_MODEL, FALLBACK_AI_MODEL, AI_COMPLETION_TOKENS, AI_TEMPERATURE, ANALYSIS_LIMITS,
     readConfig, LOCAL_PORT, CACHE_POLICY, PARTIAL_FLIGHTS_CACHE_POLICY, VALID_FLIGHT_SOURCES,
-    TOKEN_DEFAULT_LIFETIME_SECONDS, SIMULATED_FLIGHT_COUNT, MIN_REQUEST_TIMEOUT_MS,
+    TOKEN_DEFAULT_LIFETIME_SECONDS, MIN_REQUEST_TIMEOUT_MS,
     DIAGNOSTICS_TILE, DIAGNOSTICS_CACHE_TTL_MS, OVERVIEW_FALLBACK_SPAN_DEG,
     ADSB_LOL_BASE,
     ADSB_FI_BASE,
@@ -158,7 +155,7 @@ module.exports = {
     TRACK_CACHE_EMPTY_TTL_MS,
     CIRCUIT_BREAKER_COOLDOWN_MS,
     ADSB_RATE_LIMIT_COOLDOWN_MS,
-    ADSB_MAX_RETRY_AFTER_MS,
+    ADSB_FI_INTERVAL_MS,
     ADSB_BLOCKED_COOLDOWN_MS,
     DEFAULT_OPENSKY_TIMEOUT_MS,
     OPENSKY_OAUTH_TIMEOUT_MS,

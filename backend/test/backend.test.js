@@ -285,7 +285,8 @@ test('flightService aborts stalled JSON body streams within timeout budget and b
     const elapsed = Date.now() - started;
 
     assert.equal(res.status, 200);
-    assert.equal(res.body._fallback, true);
+    assert.equal(res.body.source, 'unavailable');
+    assert.deepEqual(res.body.flights, []);
     assert.ok(elapsed < 2_500, `Expected stalled body stream to abort quickly, took ${elapsed}ms`);
 });
 
@@ -365,15 +366,16 @@ for (const status of [401, 403, 429, 503]) {
     });
 }
 
-test('All upstream failures and the overview OpenSky attempt appear in the simulated response', async () => {
+test('All upstream failures and the overview OpenSky attempt are reported without creating aircraft', async () => {
     const service = createFlightService({
         preferAdsbPrimary: true,
         fetchImpl: async (url) => new Response(null, { status: (url.includes('adsb.lol') || url.includes('adsb.fi')) ? 429 : 503 }),
     });
     const { body } = await service.getFlights({ lat_min: -60, lon_min: -180, lat_max: 75, lon_max: 180 });
-    assert.equal(body.source, 'simulation');
-    assert.equal(body.isSimulated, true);
-    assert.equal(body.flights.length, 20);
+    assert.equal(body.source, 'unavailable');
+    assert.equal(body.isSimulated, false);
+    assert.deepEqual(body.flights, []);
+    assert.equal(body._meta.sourceTimestamp, null);
     assert.equal(body.upstreamStatus, 503);
     assert.ok(body.upstreamFailures.some(({ source, status }) => source === 'adsb.lol' && status === 429));
     assert.equal(body.upstreamFailures.at(-1).source, 'opensky');
@@ -445,7 +447,7 @@ test('Expired live snapshots are served stale after 429 and repeated requests ho
         fetchImpl: async (url) => {
             if (!url.includes('adsb.lol') && !url.includes('adsb.fi')) return new Response(null, { status: 503 });
             adsbCalls++;
-            if (adsbCalls > 1) return new Response(null, { status: 429, headers: { 'Retry-After': '30' } });
+            if (adsbCalls > 1) return new Response(null, { status: 429, headers: { 'Retry-After': '600' } });
             return Response.json({ now: Date.now(), ac: [{ hex: 'aabbef', lat: 51, lon: 9,
                 alt_baro: 34_000, gs: 440, seen_pos: 0.5 }] });
         },
@@ -459,6 +461,8 @@ test('Expired live snapshots are served stale after 429 and repeated requests ho
     assert.equal(stale.body._meta.sourceTimestamp, live.body._meta.sourceTimestamp);
     assert.ok(stale.body.upstreamFailures.some(({ status }) => status === 429));
     assert.equal(service.isAdsbCoolingDown(), true);
+    await service.getFlights(regressionBbox);
+    t.mock.timers.tick(61_000);
     await service.getFlights(regressionBbox);
     assert.equal(adsbCalls, 3);
 });
@@ -531,7 +535,7 @@ test('ADS-B failover uses adsb.fi v3 on 429, serves cross-isolate edge stale fal
     // 1. adsb.lol 429 fails over cleanly to adsb.fi v3 (/api/v3/lat/... with float seconds `now`)
     const seenUrls = [];
     const failoverService = createFlightService({
-        preferAdsbPrimary: true,
+        ...require('../lib/config').readConfig({}, { worker: true }),
         edgeCache,
         tileCacheTtlMs: 20_000,
         fetchImpl: async (url) => {
@@ -666,7 +670,7 @@ test('Workers KV persists tiles across isolates with write throttling, passes op
     assert.equal(kvFresh.body.flights[0].icao24, '4bb0ec');
     assert.equal(upstreamHits, 0);
 
-    // Expired KV snapshot rescues cold isolate when all upstreams fail (serving _stale instead of simulation)
+    // Expired KV snapshot rescues cold isolate when all upstreams fail (serving _stale on failure)
     const coldStaleService = createFlightService({
         preferAdsbPrimary: true,
         kvStore,
@@ -769,8 +773,9 @@ test('persisted tiles outside stale grace do not return as current observations'
         fetchImpl: async () => new Response(null, { status: 503 }),
     });
     const { body } = await service.getFlights(regressionBbox);
-    assert.equal(body.isSimulated, true);
-    assert.ok(!body.flights.some(f => f.icao24 === samplePlane.hex));
+    assert.equal(body.isSimulated, false);
+    assert.equal(body.source, 'unavailable');
+    assert.deepEqual(body.flights, []);
 });
 
 test('a missing region is marked partial and retried without reloading the warm region', async () => {
@@ -861,4 +866,27 @@ test('OpenSky uses the same deployment budget and keeps genuine traffic above 45
     assert.equal(body.source, 'opensky');
     assert.equal(body.flights.length, 1000);
     assert.equal(body.isSimulated, false);
+});
+
+test('Worker paces fallback requests across separate viewports during primary throttling', async () => {
+    const { readConfig, ADSB_FI_INTERVAL_MS } = require('../lib/config');
+    const starts = [];
+    let primaryCalls = 0;
+    const service = createFlightService({
+        ...readConfig({ MAX_ADSB_TILES: '1' }, { worker: true }),
+        fetchImpl: async (url) => {
+            if (url.includes('adsb.lol')) {
+                primaryCalls++;
+                return new Response(null, { status: 429 });
+            }
+            assert.equal(new URL(url).hostname, 'opendata.adsb.fi');
+            starts.push(Date.now());
+            return Response.json({ now: Date.now() / 1000, ac: [] });
+        },
+    });
+    await service.getFlights(regressionBbox);
+    await service.getFlights({ lat_min: 10, lat_max: 11, lon_min: 70, lon_max: 71 });
+    assert.equal(primaryCalls, 1);
+    assert.equal(starts.length, 2);
+    assert.ok(starts[1] - starts[0] >= ADSB_FI_INTERVAL_MS - 2);
 });
