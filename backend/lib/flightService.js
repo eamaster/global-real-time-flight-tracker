@@ -286,7 +286,7 @@ function createFlightService(options = {}) {
             }
             if (controller.signal.aborted) throw controller.signal.reason;
             const response = await fetchImpl(url, {
-                ...(authenticated ? { redirect: 'error' } : {}),
+                ...(authenticated ? { redirect: 'manual' } : {}),
                 ...init,
                 headers: {
                     Accept: 'application/json',
