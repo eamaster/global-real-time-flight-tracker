@@ -27,7 +27,10 @@ export const ProjectSupport = memo(function ProjectSupport({ online }) {
     return (
         <dialog id="project-support" ref={dialog} aria-labelledby="support-title"
             onKeyDown={(event) => event.stopPropagation()}
-            onClose={() => document.querySelector('.support-trigger')?.focus()}>
+            onClose={() => {
+                // Native focus restoration can lose its target when the offline view replaces the nav.
+                if (document.activeElement === document.body) document.querySelector('.support-trigger')?.focus();
+            }}>
             <header>
                 <h2 id="support-title">Support Independent Innovation</h2>
                 <button type="button" aria-label="Close support dialog" onClick={close}>
