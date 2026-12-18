@@ -285,3 +285,16 @@ Open a live aircraft and use **Explain with AI** to verify the binding after dep
 ## License
 
 Released under the [MIT License](https://opensource.org/licenses/MIT).
+
+### Authenticated flight data
+
+Flight data from [ADSB.lol](https://www.adsb.lol/) is available under the
+[Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+From `backend`, apply `npx wrangler d1 migrations apply FEED_BUDGET --remote`
+before enabling `npx wrangler secret put ADSB_LOL_API_KEY`. For another account,
+bind your own D1 database first. Never put the key in Vite variables.
+
+The Worker shares four burst slots across map, search, detail and scheduled
+requests, replenishing 950 slots per day. It pauses after 900 MB of measured
+successful response bodies per UTC day and honors provider cooldowns. These
+counters cover this Worker only. The local Express server has no D1 budget.

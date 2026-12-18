@@ -16,7 +16,7 @@ const flightUtils = require('./flightUtils');
 const openskyApi = require('./openskyApi');
 
 const {
-    readConfig, TOKEN_DEFAULT_LIFETIME_SECONDS, MIN_REQUEST_TIMEOUT_MS, DIAGNOSTICS_TILE,
+    ADSB_LOL_BASE, readConfig, TOKEN_DEFAULT_LIFETIME_SECONDS, MIN_REQUEST_TIMEOUT_MS, DIAGNOSTICS_TILE,
     DIAGNOSTICS_CACHE_TTL_MS, OVERVIEW_FALLBACK_SPAN_DEG, USER_AGENT, SEARCH_CACHE_TTL_MS,
     INFO_CACHE_HIT_TTL_MS, INFO_CACHE_MISS_TTL_MS, TRACK_CACHE_HIT_TTL_MS, TRACK_CACHE_EMPTY_TTL_MS,
     CIRCUIT_BREAKER_COOLDOWN_MS, ADSB_RATE_LIMIT_COOLDOWN_MS, ADSB_FI_INTERVAL_MS,
@@ -25,6 +25,12 @@ const {
     KV_TILE_TTL_S, KV_WRITE_INTERVAL_MS,
     DEFAULT_DIAGNOSTICS_TIMEOUT_MS, MIN_REMAINING_BUDGET_MS,
 } = require('./config');
+
+async function readMeteredJson(response, budget) {
+    const bytes = await response.arrayBuffer();
+    await budget.record(bytes.byteLength);
+    return JSON.parse(new TextDecoder().decode(bytes));
+}
 
 function normalizeEpochSec(raw) {
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
@@ -35,12 +41,11 @@ function normalizeEpochSec(raw) {
 
 function buildAdsbProviders(config) {
     const formatCoords = ({ lat, lon, radiusNm }) => `${lat.toFixed(4)}/lon/${lon.toFixed(4)}/dist/${radiusNm}`;
-    const adsbLolHeaders = config.adsbApiKey ? { 'x-api-key': config.adsbApiKey } : {};
     const providers = [
         {
             id: 'adsb.lol',
             base: config.adsbBase,
-            headers: adsbLolHeaders,
+            headers: {},
             buildUrl: (tile) => `${config.adsbBase}/v2/lat/${formatCoords(tile)}`,
             extractAircraft: (payload) => (Array.isArray(payload?.ac) ? payload.ac : null),
         },
@@ -274,17 +279,25 @@ function createFlightService(options = {}) {
         }, effectiveTimeout);
 
         try {
+            const authenticated = config.adsbApiKey && url.startsWith(ADSB_LOL_BASE + '/v2/');
+            const budget = authenticated && config.feedBudget;
+            if (budget && !await budget.reserve()) {
+                throw Object.assign(new Error('Feed budget reserved'), { code: 'rate_limit_cooldown' });
+            }
+            if (controller.signal.aborted) throw controller.signal.reason;
             const response = await fetchImpl(url, {
+                ...(authenticated ? { redirect: 'error' } : {}),
                 ...init,
                 headers: {
                     Accept: 'application/json',
                     'User-Agent': USER_AGENT,
                     ...(init.headers || {}),
+                    ...(authenticated ? { 'x-api-key': config.adsbApiKey } : {}),
                 },
                 signal: controller.signal,
             });
 
-            if (!parseJson) {
+            if (!parseJson && (!budget || response.ok)) {
                 await response.body?.cancel().catch(() => {});
                 return { ok: response.ok, status: response.status, data: null };
             }
@@ -300,10 +313,13 @@ function createFlightService(options = {}) {
                     if (Number.isFinite(delay) && delay > 0) err.retryAfterMs = delay;
                 }
                 await response.body?.cancel().catch(() => {});
+                if (budget && [401, 403, 429].includes(err.status)) {
+                    await budget.record(0, Math.max(err.retryAfterMs || 0, ADSB_BLOCKED_COOLDOWN_MS));
+                }
                 throw err;
             }
 
-            const data = await response.json();
+            const data = budget ? await readMeteredJson(response, budget) : await response.json();
             return { ok: true, status: response.status, data };
         } catch (err) {
             if (controller.signal.aborted && !err?.status) {
@@ -930,6 +946,11 @@ function createFlightService(options = {}) {
             return warmResult;
         }
 
+        // Do not spend a limited key on synthetic health probes.
+        if (config.adsbApiKey) {
+            return { status: 'unknown', source: 'adsb.lol', upstreamStatus: null,
+                errorReason: 'no_recent_sample', latencyMs: 0, timestamp: Date.now() };
+        }
         const started = Date.now();
         let activeSource = adsbProviders[0]?.id || 'adsb.lol';
         let upstreamStatus = null;

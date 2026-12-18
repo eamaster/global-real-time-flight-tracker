@@ -274,7 +274,10 @@ const FlightMap = ({
         if (map.current || !MAPBOX_TOKEN) return;
 
         const instance = new mapboxgl.Map({
-            customAttribution: '<a href="https://adsb.fi/" target="_blank" rel="noopener noreferrer">Data from adsb.fi</a>',
+            customAttribution: [
+                '<a href="https://www.adsb.lol/">ADSB.lol</a> (<a href="https://opendatacommons.org/licenses/odbl/1-0/">ODbL 1.0</a>)',
+                '<a href="https://adsb.fi/" target="_blank" rel="noopener noreferrer">Data from adsb.fi</a>',
+            ],
             container: mapContainer.current,
             style: MAP_STYLE,
             center: [DEFAULT_CENTER.lng, DEFAULT_CENTER.lat],
