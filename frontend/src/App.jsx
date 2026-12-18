@@ -1,3 +1,4 @@
+import { ProjectSupport } from './components/ProjectSupport';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import TopNav from './components/TopNav';
 import OfflineFlights from './components/OfflineFlights';
@@ -389,11 +390,13 @@ const App = () => {
     const isEmpty = status === STATUS.EMPTY && !banner;
     const hasMissingToken = status === STATUS.MISSING_TOKEN;
 
-    if (!online) return <OfflineFlights />;
+    const support = <ProjectSupport online={online} />;
+    if (!online) return <div className="App">{support}<OfflineFlights /></div>;
     const analysisFlight = liveSnapshot?.flights.find((flight) => flight.icao24 === selectedAircraft);
 
     return (
         <div className="App">
+            {support}
             <TopNav
                 flights={flights}
                 validFlightCount={validFlightCount}

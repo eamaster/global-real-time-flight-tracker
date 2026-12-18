@@ -262,6 +262,11 @@ Open a live aircraft and use **Explain with AI** to verify the binding after dep
 
 ---
 
+### Support this project
+
+- ⭐ [Star on GitHub](https://github.com/eamaster/global-real-time-flight-tracker) to help others discover the tracker.
+- ❤️ [Support this project](https://nowpayments.io/donation/hesam_innovation) with an optional contribution to Dreamwebapp for flight data and map improvements.
+
 ## License
 
 Released under the [MIT License](https://opensource.org/licenses/MIT).

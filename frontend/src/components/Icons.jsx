@@ -77,3 +77,15 @@ export const InfoCircleIcon = ({ size = 15 }) => (
     </svg>
 );
 
+
+export const HeartIcon = () => (
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 21 3.6 12.5A5.6 5.6 0 0 1 12 5a5.6 5.6 0 0 1 8.4 7.5Z" />
+    </svg>
+);
+
+export const StarIcon = () => (
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+        <path d="m12 2 3 6.5 7 1-5 5 1.2 7-6.2-3.4-6.2 3.4 1.2-7-5-5 7-1Z" />
+    </svg>
+);
