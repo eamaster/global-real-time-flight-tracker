@@ -4,7 +4,7 @@
  *
  * Responsibilities:
  *  - OpenSky OAuth2 token lifecycle + automatic circuit breaker on edge timeouts
- *  - Single/dual-tile adsb.lol viewport fetching (local, regional, and global overview)
+ *  - Bounded multi-provider viewport fetching (local, regional, and global overview)
  *  - Bounded TTL caches with stale-if-error retention + singleflight request coalescing
  *  - Full-stream AbortController timeouts covering both HTTP headers and JSON body reads
  *  - Enriched flight info (OpenSky routes + adsb.lol aircraft registration/type)
@@ -19,7 +19,7 @@ const {
     readConfig, TOKEN_DEFAULT_LIFETIME_SECONDS, MIN_REQUEST_TIMEOUT_MS, DIAGNOSTICS_TILE,
     DIAGNOSTICS_CACHE_TTL_MS, OVERVIEW_FALLBACK_SPAN_DEG, USER_AGENT, SEARCH_CACHE_TTL_MS,
     INFO_CACHE_HIT_TTL_MS, INFO_CACHE_MISS_TTL_MS, TRACK_CACHE_HIT_TTL_MS, TRACK_CACHE_EMPTY_TTL_MS,
-    CIRCUIT_BREAKER_COOLDOWN_MS, ADSB_RATE_LIMIT_COOLDOWN_MS, ADSB_MAX_RETRY_AFTER_MS,
+    CIRCUIT_BREAKER_COOLDOWN_MS, ADSB_RATE_LIMIT_COOLDOWN_MS, ADSB_FI_INTERVAL_MS,
     ADSB_BLOCKED_COOLDOWN_MS, DEFAULT_ADSB_TIMEOUT_MS, ADSB_PRIMARY_ATTEMPT_RATIO,
     MAX_TILED_FETCH_BUDGET_MS, EDGE_TILE_STALE_TTL_S,
     KV_TILE_TTL_S, KV_WRITE_INTERVAL_MS,
@@ -48,6 +48,7 @@ function buildAdsbProviders(config) {
     if (config.adsbFiBase) {
         providers.push({
             id: 'adsb.fi',
+            intervalMs: ADSB_FI_INTERVAL_MS,
             base: config.adsbFiBase,
             headers: {},
             buildUrl: (tile) => `${config.adsbFiBase}/api/v3/lat/${formatCoords(tile)}`,
@@ -240,10 +241,22 @@ function createFlightService(options = {}) {
 
     const noteAdsbRateLimit = (error, providerId = 'adsb.lol') => {
         const baseDelay = error?.status === 403 ? ADSB_BLOCKED_COOLDOWN_MS : ADSB_RATE_LIMIT_COOLDOWN_MS;
-        const retryDelay = Number.isFinite(error?.retryAfterMs)
-            ? Math.min(ADSB_MAX_RETRY_AFTER_MS, error.retryAfterMs)
-            : baseDelay;
-        adsbCooldownByProvider.set(providerId, Date.now() + retryDelay);
+        const retryDelay = Math.max(baseDelay, error.retryAfterMs || 0);
+        adsbCooldownByProvider.set(providerId, Math.max(
+            adsbCooldownByProvider.get(providerId) || 0, Date.now() + retryDelay
+        ));
+    };
+
+    // Reserve a start time before awaiting so concurrent requests cannot take the same slot.
+    const nextStart = new Map();
+    const reserveProvider = async (provider, deadline) => {
+        if (!provider.intervalMs) return true;
+        const now = Date.now();
+        const start = Math.max(now, nextStart.get(provider.id) || 0);
+        if (start + MIN_REQUEST_TIMEOUT_MS > deadline) return false;
+        nextStart.set(provider.id, start + provider.intervalMs);
+        if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
+        return !isProviderCoolingDown(provider.id);
     };
 
     /**
@@ -473,15 +486,10 @@ function createFlightService(options = {}) {
             const persistedStale = restored?.snapshot;
             const prevKvWrittenAt = Number(persistedStale?.kvWrittenAt) || 0;
 
-            const orderedProviders = [
-                ...adsbProviders.filter((p) => !isProviderCoolingDown(p.id)),
-                ...adsbProviders.filter((p) => isProviderCoolingDown(p.id)),
-            ];
-
             const effectiveBudget = deadlineAt - Date.now();
 
-            for (let i = 0; i < orderedProviders.length; i++) {
-                const provider = orderedProviders[i];
+            for (let i = 0; i < adsbProviders.length; i++) {
+                const provider = adsbProviders[i];
                 if (isProviderCoolingDown(provider.id)) {
                     tileIssues.push(upstreamIssue(
                         provider.id,
@@ -491,46 +499,31 @@ function createFlightService(options = {}) {
                     continue;
                 }
 
+                if (!await reserveProvider(provider, deadlineAt)) continue;
                 const remainingMs = deadlineAt - Date.now();
                 if (remainingMs < MIN_REQUEST_TIMEOUT_MS) break;
 
-                const hasBackup = orderedProviders.slice(i + 1).some((p) => !isProviderCoolingDown(p.id));
+                const hasBackup = adsbProviders.slice(i + 1).some((p) => !isProviderCoolingDown(p.id));
                 const attemptTimeout = hasBackup
                     ? Math.min(remainingMs, Math.max(MIN_REQUEST_TIMEOUT_MS, Math.floor(effectiveBudget * ADSB_PRIMARY_ATTEMPT_RATIO)))
                     : remainingMs;
 
-                const fetchProviderOnce = async (timeout) => {
+                try {
                     const payload = await fetchJsonWithTimeout(
                         provider.buildUrl(tile),
                         { headers: provider.headers },
-                        timeout
+                        attemptTimeout
                     );
                     const aircraft = provider.extractAircraft(payload);
                     if (!aircraft) {
                         throw Object.assign(new Error('Invalid ADS-B payload'), { code: 'invalid_payload' });
                     }
-                    return {
+                    const snapshot = {
                         aircraft,
                         timestamp: normalizeEpochSec(payload?.now),
                         source: provider.id,
                         cachedAt: Date.now(),
                     };
-                };
-
-                try {
-                    let snapshot;
-                    try {
-                        snapshot = await fetchProviderOnce(attemptTimeout);
-                    } catch (firstErr) {
-                        // One fast retry on shared-egress 429 (without explicit Retry-After) before tripping cooldown
-                        const retryRemaining = deadlineAt - Date.now() - 200;
-                        if (firstErr?.status === 429 && !firstErr.code && !firstErr.retryAfterMs && retryRemaining >= 2_000) {
-                            await new Promise((r) => setTimeout(r, 200));
-                            snapshot = await fetchProviderOnce(Math.min(attemptTimeout, retryRemaining));
-                        } else {
-                            throw firstErr;
-                        }
-                    }
                     tileCache.set(tile.key, snapshot, config.tileCacheTtlMs);
                     writePersistedTile(tile.key, snapshot, prevKvWrittenAt, ctx);
                     return { ...snapshot, issues: tileIssues };
@@ -598,7 +591,7 @@ function createFlightService(options = {}) {
             }
         }
 
-        // Rescue local viewports from a covering persisted macro hub before falling back to simulated flights
+        // Rescue local viewports from a covering persisted macro hub.
         if (!tiles.length && macroRescue?.snapshot) {
             tiles.push({ ...macroRescue.snapshot, stale: true, issues: [] });
         }
@@ -705,8 +698,11 @@ function createFlightService(options = {}) {
             }
             if (staleTiles) return { status: 200, body: staleTiles, cacheHit: true };
             console.warn(JSON.stringify({ event: 'flight_sources_unavailable', upstreamFailures: issues }));
-            const fallback = flightUtils.generateFallbackFlights(bbox.minLat, bbox.maxLat, bbox.minLon, bbox.maxLon);
-            return { status: 200, body: flightPayload(fallback, 'simulation', issues), cacheHit: false };
+            const unavailable = flightPayload({
+                flights: [], _fallback: false, timestamp: Date.now(),
+                _meta: { coverageMode: plan.mode, sourceTimestamp: null },
+            }, 'unavailable', issues);
+            return { status: 200, body: unavailable, cacheHit: false };
         });
     };
 
@@ -939,6 +935,11 @@ function createFlightService(options = {}) {
         let upstreamStatus = null;
         let errorReason = null;
         for (const provider of adsbProviders) {
+            if (isProviderCoolingDown(provider.id) ||
+                !await reserveProvider(provider, started + DEFAULT_DIAGNOSTICS_TIMEOUT_MS)) {
+                errorReason = 'rate_limit_cooldown';
+                continue;
+            }
             try {
                 const result = await requestWithTimeout(
                     provider.buildUrl(DIAGNOSTICS_TILE), { headers: provider.headers }, DEFAULT_DIAGNOSTICS_TIMEOUT_MS, false

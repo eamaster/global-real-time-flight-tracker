@@ -169,7 +169,7 @@ npm run build
 
 ### Live API verification and deployment
 
-The flight response uses the same envelope for live, stale, and simulated data. Inspect
+The flight response uses the same envelope for live, stale, and unavailable data. Inspect
 `source`, `isSimulated`, `_stale`, and `_meta.sourceTimestamp` to identify what the map
 is displaying. `upstreamFailures` lists provider names, phases, HTTP statuses, and
 reason codes. A valid empty live response remains empty.
@@ -183,8 +183,11 @@ actual counts. Set positive integer backend variables `MAX_ADSB_TILES` and
 
 The header shows **Partial** for missing regions, **Live + cached** for mixed
 samples and **Cached** when only saved observations are available. The clock shows
-the oldest sample time. Refresh continues automatically. Simulated data remains
-explicitly labelled. Zoom in for local coverage.
+the oldest sample time. Refresh continues automatically. When feeds fail, the map reuses recent
+positions in view for up to five minutes, then shows **Reconnecting** with no invented traffic.
+The [adsb.fi](https://adsb.fi/) fallback is for authorized personal, non-commercial
+use. Keep the linked map attribution and respect the one-request-per-second limit.
+Requests are paced per service instance. Set `ADSB_FI_API_BASE=` to disable it. Zoom in for local coverage.
 
 Run a local Worker from the repository root. Put optional OpenSky credentials in
 `backend/.dev.vars` using the names in `backend/.env.example`.

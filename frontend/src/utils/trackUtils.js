@@ -1,4 +1,4 @@
-import { MAX_EXTRAPOLATION_SECONDS, OVERVIEW_BBOX_THRESHOLD_DEG } from '../config/appConfig.js';
+import { MAX_CACHED_POSITION_AGE_SEC, MAX_EXTRAPOLATION_SECONDS, OVERVIEW_BBOX_THRESHOLD_DEG } from '../config/appConfig.js';
 
 /**
  * Flight kinematics, spherical dead-reckoning, trail management, and telemetry formatters.
@@ -449,24 +449,38 @@ export function positionAgeSeconds(flight, sourceTimestampSec, nowMs) {
 
 export function readFlightSnapshot(data, bounds) {
     if (!Array.isArray(data?.flights)) throw new Error('Invalid flight response');
-    const isSimulated = data.isSimulated ?? Boolean(data._fallback);
+    const isSimulated = Boolean(data.isSimulated || data._fallback || data.source === 'simulation');
+    const unavailable = isSimulated || data.source === 'unavailable';
     const { lat_min, lat_max, lon_min, lon_max } = bounds;
     const overview = Math.max(Math.abs(lat_max - lat_min), Math.abs(lon_max - lon_min))
         > OVERVIEW_BBOX_THRESHOLD_DEG;
     const meta = data._meta;
     const mixed = data._stale && meta?.tilesSucceeded > 0;
-    const feedLabel = isSimulated ? 'Simulated'
+    const feedLabel = unavailable ? 'Reconnecting'
         : mixed ? 'Live + cached'
         : data._stale ? 'Cached'
         : meta?.partial || meta?.tilesSucceeded < meta?.tilesQueried ? 'Partial'
         : null;
     return {
-        flights: data.flights.map(normalizeFlightTelemetry).filter(Boolean),
+        flights: unavailable ? [] : data.flights.map(normalizeFlightTelemetry).filter(Boolean),
         coverageMode: data._meta?.coverageMode || (overview ? 'overview' : 'local'),
-        sourceTimestampSec: data._meta?.sourceTimestamp ?? Math.floor(Date.now() / 1000),
+        sourceTimestampSec: unavailable ? null : data._meta?.sourceTimestamp ?? Math.floor(Date.now() / 1000),
         isSimulated,
         isStale: Boolean(data._stale),
         feedLabel,
-        warning: isSimulated ? data._message || 'Live data unavailable. Showing simulated flights.' : null,
+        unavailable,
     };
+}
+
+export function recentFlights(snapshot, bounds, nowSec = Date.now() / 1000) {
+    const cutoff = nowSec - MAX_CACHED_POSITION_AGE_SEC;
+    if (!snapshot || snapshot.isSimulated || !(snapshot.sourceTimestampSec >= cutoff)) return [];
+    const { lat_min, lat_max, lon_min, lon_max } = bounds;
+    return snapshot.flights.map(normalizeFlightTelemetry).filter(flight => {
+        if (!flight || (flight.time_position ?? snapshot.sourceTimestampSec) < cutoff) return false;
+        const { latitude, longitude } = flight;
+        return latitude >= lat_min && latitude <= lat_max && (lon_min <= lon_max
+            ? longitude >= lon_min && longitude <= lon_max
+            : longitude >= lon_min || longitude <= lon_max);
+    });
 }

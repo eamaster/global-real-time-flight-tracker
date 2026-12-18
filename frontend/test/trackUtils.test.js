@@ -167,8 +167,8 @@ test('apiClient isolates per-attempt timeouts from caller AbortController and fa
 });
 
 
-test('flight snapshots validate telemetry and preserve live and simulated feed states', async () => {
-    const { readFlightSnapshot, resolveFlightTrack, trackPathToCoordinates } = await import('../src/utils/trackUtils.js');
+test('flight snapshots validate telemetry and reject simulated traffic', async () => {
+    const { readFlightSnapshot, recentFlights, resolveFlightTrack, trackPathToCoordinates } = await import('../src/utils/trackUtils.js');
     const bounds = { lat_min: 49, lon_min: 8, lat_max: 52, lon_max: 10 };
     const aircraft = { icao24: 'ABC123', callsign: 'EX123', latitude: 51, longitude: 9, true_track: 275, altitude_ft: 32_808 };
     const data = {
@@ -180,18 +180,23 @@ test('flight snapshots validate telemetry and preserve live and simulated feed s
     assert.equal(live.sourceTimestampSec, 10);
     assert.equal(resolveFlightTrack(live.flights[0]), 275);
     assert.deepEqual(trackPathToCoordinates([[10, aircraft.latitude, aircraft.longitude]]), [[9, 51]]);
-    assert.equal(live.warning, null);
     assert.equal(readFlightSnapshot({ ...data, source: 'adsb.fi' }, bounds).isSimulated, false);
-    assert.equal(readFlightSnapshot({ ...data, source: 'adsb.fi' }, bounds).warning, null);
     const cached = readFlightSnapshot({ ...data, _stale: true }, bounds);
-    assert.equal(cached.warning, null);
     assert.equal(cached.feedLabel, 'Cached');
     assert.equal(cached.isStale, true);
     assert.equal(live.feedLabel, null);
     const partial = { ...data, _meta: { tilesQueried: 2, tilesSucceeded: 1 } };
     assert.equal(readFlightSnapshot(partial, bounds).feedLabel, 'Partial');
     assert.equal(readFlightSnapshot({ ...partial, _stale: true }, bounds).feedLabel, 'Live + cached');
-    assert.match(readFlightSnapshot({ ...data, isSimulated: true }, bounds).warning, /simulated/);
+    for (const outage of [{ isSimulated: true }, { source: 'simulation' }, { source: 'unavailable' }]) {
+        const snapshot = readFlightSnapshot({ ...data, ...outage }, bounds);
+        assert.equal(snapshot.unavailable, true);
+        assert.deepEqual(snapshot.flights, []);
+        assert.equal(snapshot.sourceTimestampSec, null);
+    }
+    assert.deepEqual(recentFlights(live, bounds, 11), live.flights);
+    assert.deepEqual(recentFlights(live, bounds, 400), []);
+    assert.deepEqual(recentFlights(live, { ...bounds, lat_max: 50 }, 11), []);
     assert.equal(readFlightSnapshot({ flights: [], _fallback: true }, bounds).isSimulated, true);
     assert.throws(() => readFlightSnapshot({}, bounds), /Invalid flight response/);
 });

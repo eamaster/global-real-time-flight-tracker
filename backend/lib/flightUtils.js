@@ -1,7 +1,7 @@
 /**
  * Shared utility library for Flight Tracker backend.
  * Unifies constants, coordinate math, viewport tiling, data transformation,
- * validation, filtering, and simulated fallbacks.
+ * validation and filtering.
  * Used identically by both server.js (Node.js/Express) and worker.js (Cloudflare Workers).
  */
 
@@ -14,7 +14,6 @@ const {
 
 const { normalizeIcao24 } = require('./openskyApi');
 const {
-    SIMULATED_FLIGHT_COUNT,
     MIN_ALTITUDE_M,
     MIN_SPEED_MPS,
     MAX_POSITION_AGE_S,
@@ -640,71 +639,6 @@ const buildAdsbLolResponse = (tiles, minLat, maxLat, minLon, maxLon, extraMeta =
     };
 };
 
-/**
- * Deterministic-feeling fallback flights only used when ALL live upstream sources fail.
- */
-const generateFallbackFlights = (minLat, maxLat, minLon, maxLon) => {
-    const sampleFlights = [];
-    const numFlights = SIMULATED_FLIGHT_COUNT;
-    const now = Math.floor(Date.now() / 1000);
-
-    const templates = [
-        { hex: '3c658a', callsign: 'DLH400', country: 'Germany', cat: 6, alt: 10972, spd: 245, hdg: 288 },
-        { hex: '4009f1', callsign: 'BAW117', country: 'United Kingdom', cat: 6, alt: 11582, spd: 252, hdg: 282 },
-        { hex: '394a01', callsign: 'AFR006', country: 'France', cat: 6, alt: 10668, spd: 240, hdg: 292 },
-        { hex: '4bb142', callsign: 'THY1951', country: 'Turkey', cat: 6, alt: 11277, spd: 238, hdg: 305 },
-        { hex: 'a835af', callsign: 'UAL901', country: 'United States', cat: 6, alt: 10363, spd: 248, hdg: 68 },
-        { hex: '484130', callsign: 'KLM641', country: 'Netherlands', cat: 6, alt: 10972, spd: 244, hdg: 285 },
-        { hex: '4ca7b5', callsign: 'RYR42A', country: 'Ireland', cat: 4, alt: 9753, spd: 222, hdg: 145 },
-        { hex: '4b1804', callsign: 'SWR160', country: 'Switzerland', cat: 6, alt: 11887, spd: 255, hdg: 58 },
-    ];
-
-    const latSpan = Math.max(2, maxLat - minLat);
-    const lonSpan = Math.max(2, maxLon - minLon);
-
-    for (let i = 0; i < numFlights; i++) {
-        const tpl = templates[i % templates.length];
-        const fracLat = ((i * 0.37 + 0.15) % 0.85) + 0.07;
-        const fracLon = ((i * 0.53 + 0.11) % 0.85) + 0.07;
-        const lat = Math.max(-80, Math.min(80, minLat + fracLat * latSpan));
-        const lon = Math.max(-179, Math.min(179, minLon + fracLon * lonSpan));
-
-        sampleFlights.push([
-            `f000${i.toString(16).padStart(2, '0')}`,
-            `${tpl.callsign}${i > 7 ? i : ''}`,
-            tpl.country,
-            now,
-            now,
-            lon,
-            lat,
-            tpl.alt,
-            false,
-            tpl.spd,
-            (tpl.hdg + i * 19) % 360,
-            0,
-            [],
-            tpl.alt + 120,
-            '1000',
-            false,
-            0,
-            tpl.cat,
-        ]);
-    }
-
-    const { flights } = processFlightStates(sampleFlights, now);
-
-    return {
-        flights,
-        _fallback: true,
-        _message: 'Live ADS-B feeds temporarily unreachable. Showing simulated flights.',
-        _meta: {
-            coverageMode: 'fallback',
-            sourceTimestamp: now,
-        },
-        timestamp: Date.now(),
-    };
-};
-
 module.exports = {
     MIN_ALTITUDE_M,
     MIN_SPEED_MPS,
@@ -733,5 +667,4 @@ module.exports = {
     dedupeAndLimitFlights,
     parseAdsbTraceToTrack,
     buildAdsbLolResponse,
-    generateFallbackFlights,
 };

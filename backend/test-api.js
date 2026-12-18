@@ -37,13 +37,17 @@ async function runSmokeTests(baseOverride, { requireLive = process.env.REQUIRE_L
                 assert.ok(Array.isArray(body.flights));
                 assert.ok(VALID_FLIGHT_SOURCES.includes(body.source));
                 assert.equal(body.isSimulated, body._fallback);
-                assert.equal(body.isSimulated, body.source === 'simulation');
+                assert.equal(body.isSimulated, false);
+                const unavailable = body.source === 'unavailable';
                 assert.ok(Number.isFinite(body.timestamp));
-                assert.ok(Number.isFinite(body._meta.sourceTimestamp));
+                if (unavailable) {
+                    assert.equal(body._meta.sourceTimestamp, null);
+                    assert.equal(body.flights.length, 0);
+                } else assert.ok(Number.isFinite(body._meta.sourceTimestamp));
                 assert.ok(Array.isArray(body.upstreamFailures));
                 assert.ok(body.upstreamStatus === null || Number.isInteger(body.upstreamStatus));
                 assert.ok(body.errorReason === null || typeof body.errorReason === 'string');
-                if (body.isSimulated || body._stale) {
+                if (unavailable || body._stale) {
                     assert.equal(response.headers.get('cache-control'), 'no-store');
                 }
                 if (requireLive) assert.ok(!body.isSimulated && !body._stale && body.flights.length,

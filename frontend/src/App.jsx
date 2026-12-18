@@ -3,7 +3,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import TopNav from './components/TopNav';
 import OfflineFlights from './components/OfflineFlights';
 import FlightAnalysis from './components/FlightAnalysis';
-import { saveOfflineSnapshot } from './utils/offlineSnapshot';
+import { loadOfflineSnapshot, saveOfflineSnapshot } from './utils/offlineSnapshot';
 import FlightMap from './components/FlightMap';
 import {
     AlertTriangleIcon,
@@ -22,16 +22,11 @@ import {
     SAME_BBOX_FRESH_MS,
     FLIGHTS_REQUEST_TIMEOUT_MS,
     SEARCH_REQUEST_TIMEOUT_MS,
-    MAX_FETCH_RETRIES,
-    RETRY_BASE_DELAY_MS,
-    SIMULATED_RETRY_MAX,
-    SIMULATED_RETRY_DELAY_MS,
     TRANSIENT_TOAST_DURATION_MS,
 } from './config/appConfig';
-import { quantizeBounds, normalizeIcao24, normalizeFlightTelemetry, readFlightSnapshot } from './utils/trackUtils';
+import { quantizeBounds, normalizeIcao24, normalizeFlightTelemetry, readFlightSnapshot, recentFlights } from './utils/trackUtils';
 import {
     fetchApiWithFailover,
-    isTimeoutError,
     isCallerAbortError,
 } from './utils/apiClient';
 import './App.css';
@@ -69,22 +64,18 @@ const App = () => {
     const [isSearchingGlobal, setIsSearchingGlobal] = useState(false);
     const [activeApiUrl, setActiveApiUrl] = useState(API_URL);
 
-    const flightsRef = useRef(flights);
     const activeApiUrlRef = useRef(activeApiUrl);
     const abortControllerRef = useRef(null);
     const searchAbortRef = useRef(null);
     const pollTimerRef = useRef(null);
-    const retryTimerRef = useRef(null);
     const toastTimerRef = useRef(null);
     const lastBoundsRef = useRef(null);
     const inFlightBboxKeyRef = useRef(null);
     const lastFetchedBboxKeyRef = useRef(null);
     const lastFetchEpochRef = useRef(0);
-    const hasLiveTrafficRef = useRef(false);
-    const retryCountRef = useRef(0);
+    const lastSnapshotRef = useRef(null);
     const mapActionsRef = useRef(null);
 
-    flightsRef.current = flights;
     activeApiUrlRef.current = activeApiUrl;
 
     const showTransientToast = useCallback((type, text, durationMs = TRANSIENT_TOAST_DURATION_MS) => {
@@ -101,10 +92,6 @@ const App = () => {
         if (pollTimerRef.current) {
             clearTimeout(pollTimerRef.current);
             pollTimerRef.current = null;
-        }
-        if (retryTimerRef.current) {
-            clearTimeout(retryTimerRef.current);
-            retryTimerRef.current = null;
         }
     }, []);
 
@@ -151,12 +138,17 @@ const App = () => {
 
         const path = `${FLIGHTS_PATH}?lat_min=${qBounds.lat_min}&lon_min=${qBounds.lon_min}&lat_max=${qBounds.lat_max}&lon_max=${qBounds.lon_max}`;
 
-        const markCached = () => {
-            if (!hasLiveTrafficRef.current) return;
-            setFeedLabel('Cached');
+        const showRecent = () => {
+            const previous = lastSnapshotRef.current ?? loadOfflineSnapshot();
+            const recent = recentFlights(previous, qBounds);
+            setFlights(recent);
             setLiveSnapshot(null);
+            setSourceTimestampSec(recent.length ? previous.sourceTimestampSec : null);
+            setFeedLabel(recent.length ? 'Cached' : 'Reconnecting');
+            setStatus(recent.length ? STATUS.SUCCESS : STATUS.API_ERROR);
+            lastFetchedBboxKeyRef.current = null;
+            setBanner((prev) => (prev?.canRetry ? null : prev));
         };
-        let retryScheduled = false;
 
         try {
             const data = await fetchApiWithFailover(path, {
@@ -171,81 +163,36 @@ const App = () => {
 
             const snapshot = readFlightSnapshot(data, qBounds);
 
-            // Auto-retry cleanly past backend cooldown before flashing simulated flights on cold load or over live traffic
-            if (snapshot.isSimulated && retryCountRef.current < SIMULATED_RETRY_MAX) {
-                retryCountRef.current += 1;
-                retryScheduled = true;
-                retryTimerRef.current = setTimeout(() => {
-                    fetchFlights({ force: true });
-                }, SIMULATED_RETRY_DELAY_MS * retryCountRef.current);
-                markCached();
-                if (flightsRef.current.length === 0 || hasLiveTrafficRef.current) {
-                    return;
-                }
-            }
+            if (snapshot.unavailable) return showRecent();
 
             setFlights(snapshot.flights);
-            hasLiveTrafficRef.current = !snapshot.isSimulated && snapshot.flights.length > 0;
+            lastSnapshotRef.current = snapshot;
             saveOfflineSnapshot(snapshot);
-            setLiveSnapshot(snapshot.isSimulated || snapshot.isStale ? null : snapshot);
+            setLiveSnapshot(snapshot.isStale ? null : snapshot);
             setCoverageMode(snapshot.coverageMode);
             setSourceTimestampSec(snapshot.sourceTimestampSec);
             setFeedLabel(snapshot.feedLabel);
             lastFetchedBboxKeyRef.current = qKey;
             lastFetchEpochRef.current = Date.now();
-            if (!snapshot.isSimulated) retryCountRef.current = 0;
 
             setStatus(snapshot.flights.length === 0 ? STATUS.EMPTY : STATUS.SUCCESS);
 
-            if (snapshot.warning) {
-                setBanner({ type: 'warning', text: snapshot.warning, canRetry: true });
-            } else {
-                setBanner((prev) => (prev?.canRetry ? null : prev));
-            }
+            setBanner((prev) => (prev?.canRetry ? null : prev));
         } catch (err) {
             if (isCallerAbortError(err, controller.signal)) return;
 
-            markCached();
-            const timedOut = isTimeoutError(err);
-            const shouldAutoRetry = timedOut || !err.httpStatus || err.httpStatus >= 500;
-            const canRetryQuietly = shouldAutoRetry && retryCountRef.current < MAX_FETCH_RETRIES;
-
-            if (canRetryQuietly) {
-                const attemptNumber = retryCountRef.current + 1;
-                const backoffMs = Math.pow(2, retryCountRef.current) * RETRY_BASE_DELAY_MS;
-                retryCountRef.current = attemptNumber;
-                retryScheduled = true;
-                retryTimerRef.current = setTimeout(() => {
-                    fetchFlights({ force: true });
-                }, backoffMs);
-
-                // Keep existing dead-reckoning traffic smooth during transient background retries
-                if (flightsRef.current.length > 0) {
-                    return;
-                }
-            }
-
-            let msg = 'Unable to load live flight data.';
+            showRecent();
             if (err.httpStatus === 413) {
-                msg = 'Viewport area is very wide — zoom in slightly to load dense local flights.';
-            } else if (err.httpStatus === 429) {
-                msg = 'Upstream rate limit reached. Waiting for next refresh window.';
-            } else if (timedOut || err.httpStatus >= 500) {
-                msg = retryScheduled
-                    ? 'Flight feed timed out. Retrying automatically...'
-                    : 'Flight feed temporarily slow. Click Retry or wait for next scan.';
+                setBanner({ type: 'info', text: 'Zoom in to load flights in this area.', canRetry: true });
+            } else if (err.httpStatus && err.httpStatus < 500 && err.httpStatus !== 429) {
+                setBanner({ type: 'error', text: 'Unable to load flight data.', canRetry: true });
             }
-
-            if (flightsRef.current.length === 0) {
-                setStatus(STATUS.API_ERROR);
-            }
-            setBanner({ type: 'error', text: msg, canRetry: true });
         } finally {
             if (abortControllerRef.current === controller) {
                 inFlightBboxKeyRef.current = null;
                 setIsRefreshing(false);
             }
-            if (!controller.signal.aborted && !retryScheduled && document.visibilityState !== 'hidden') {
+            if (!controller.signal.aborted && document.visibilityState !== 'hidden') {
                 pollTimerRef.current = setTimeout(() => {
                     fetchFlights({ force: true });
                 }, FETCH_INTERVAL_MS);
@@ -283,7 +230,6 @@ const App = () => {
 
     const handleBoundsChange = useCallback((bounds) => {
         lastBoundsRef.current = bounds;
-        retryCountRef.current = 0;
         fetchFlights();
     }, [fetchFlights]);
 
@@ -381,7 +327,6 @@ const App = () => {
     }, [flights, handleApiFailover, handleSelectFlightObject, showTransientToast]);
 
     const handleManualRefresh = useCallback(() => {
-        retryCountRef.current = 0;
         setBanner(null);
         fetchFlights({ force: true });
     }, [fetchFlights]);
