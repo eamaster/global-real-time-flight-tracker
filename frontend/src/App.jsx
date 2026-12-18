@@ -24,7 +24,7 @@ import {
     SEARCH_REQUEST_TIMEOUT_MS,
     TRANSIENT_TOAST_DURATION_MS,
 } from './config/appConfig';
-import { quantizeBounds, normalizeIcao24, normalizeFlightTelemetry, readFlightSnapshot, recentFlights } from './utils/trackUtils';
+import { quantizeBounds, normalizeIcao24, normalizeFlightTelemetry, readFlightSnapshot, createViewportHistory } from './utils/trackUtils';
 import {
     fetchApiWithFailover,
     isCallerAbortError,
@@ -73,7 +73,12 @@ const App = () => {
     const inFlightBboxKeyRef = useRef(null);
     const lastFetchedBboxKeyRef = useRef(null);
     const lastFetchEpochRef = useRef(0);
-    const lastSnapshotRef = useRef(null);
+    const [history] = useState(() => {
+        const views = createViewportHistory();
+        const saved = loadOfflineSnapshot();
+        if (saved) views.remember('offline', saved);
+        return views;
+    });
     const mapActionsRef = useRef(null);
 
     activeApiUrlRef.current = activeApiUrl;
@@ -138,17 +143,20 @@ const App = () => {
 
         const path = `${FLIGHTS_PATH}?lat_min=${qBounds.lat_min}&lon_min=${qBounds.lon_min}&lat_max=${qBounds.lat_max}&lon_max=${qBounds.lon_max}`;
 
-        const showRecent = () => {
-            const previous = lastSnapshotRef.current ?? loadOfflineSnapshot();
-            const recent = recentFlights(previous, qBounds);
+        let pollDelay = FETCH_INTERVAL_MS;
+        const showRecent = (emptyLabel) => {
+            const cached = history.lookup(qBounds);
+            const recent = cached?.flights ?? [];
             setFlights(recent);
             setLiveSnapshot(null);
-            setSourceTimestampSec(recent.length ? previous.sourceTimestampSec : null);
-            setFeedLabel(recent.length ? 'Cached' : 'Reconnecting');
+            setSourceTimestampSec(cached?.sourceTimestampSec ?? null);
+            setFeedLabel(recent.length ? 'Cached' : emptyLabel);
             setStatus(recent.length ? STATUS.SUCCESS : STATUS.API_ERROR);
             lastFetchedBboxKeyRef.current = null;
             setBanner((prev) => (prev?.canRetry ? null : prev));
         };
+
+        if (lastFetchedBboxKeyRef.current !== qKey) showRecent('Updating');
 
         try {
             const data = await fetchApiWithFailover(path, {
@@ -163,10 +171,24 @@ const App = () => {
 
             const snapshot = readFlightSnapshot(data, qBounds);
 
-            if (snapshot.unavailable) return showRecent();
+            if (snapshot.unavailable) {
+                const delay = data._meta?.retryAfterMs;
+                if (Number.isFinite(delay) && delay > 0) {
+                    // Other providers and shared cache entries may recover sooner.
+                    pollDelay = Math.min(4 * FETCH_INTERVAL_MS, delay + 1000);
+                    const retry = new Date(Date.now() + pollDelay).toLocaleTimeString([], {
+                        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+                    });
+                    return showRecent(`Retry at ${retry}`);
+                }
+                return showRecent(snapshot.feedLabel);
+            }
+            if (!snapshot.flights.length && (snapshot.isStale || data._meta?.partial)) {
+                return showRecent('Partial');
+            }
 
             setFlights(snapshot.flights);
-            lastSnapshotRef.current = snapshot;
+            history.remember(qKey, snapshot);
             saveOfflineSnapshot(snapshot);
             setLiveSnapshot(snapshot.isStale ? null : snapshot);
             setCoverageMode(snapshot.coverageMode);
@@ -181,7 +203,7 @@ const App = () => {
         } catch (err) {
             if (isCallerAbortError(err, controller.signal)) return;
 
-            showRecent();
+            showRecent('Reconnecting');
             if (err.httpStatus === 413) {
                 setBanner({ type: 'info', text: 'Zoom in to load flights in this area.', canRetry: true });
             } else if (err.httpStatus && err.httpStatus < 500 && err.httpStatus !== 429) {
@@ -195,10 +217,10 @@ const App = () => {
             if (!controller.signal.aborted && document.visibilityState !== 'hidden') {
                 pollTimerRef.current = setTimeout(() => {
                     fetchFlights({ force: true });
-                }, FETCH_INTERVAL_MS);
+                }, pollDelay);
             }
         }
-    }, [clearScheduledTimers, handleApiFailover]);
+    }, [clearScheduledTimers, handleApiFailover, history]);
 
     // Pause polling when tab is hidden; refresh cleanly when returning to tab
     useEffect(() => {

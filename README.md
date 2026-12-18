@@ -294,7 +294,12 @@ From `backend`, apply `npx wrangler d1 migrations apply FEED_BUDGET --remote`
 before enabling `npx wrangler secret put ADSB_LOL_API_KEY`. For another account,
 bind your own D1 database first. Never put the key in Vite variables.
 
-The Worker shares four burst slots across map, search, detail and scheduled
-requests, replenishing 950 slots per day. It pauses after 900 MB of measured
+The Worker reserves two of four burst slots for newly visited areas. Map, search, detail and scheduled
+requests share 950 replenishments per day. It pauses after 900 MB of measured
 successful response bodies per UTC day and honors provider cooldowns. These
 counters cover this Worker only. The local Express server has no D1 budget.
+
+The map keeps up to six recent views in memory. Returning to an area can show
+cached aircraft while refreshing. Positions expire after five minutes. When
+the shared budget is exhausted and no positions are available, the header
+shows the next local retry time. A retry can still encounter limited coverage.

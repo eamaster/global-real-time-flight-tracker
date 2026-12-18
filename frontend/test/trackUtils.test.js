@@ -226,3 +226,18 @@ test('replayed samples use actual elapsed time and stop at the projection limit'
     assert.equal(positionAgeSeconds({ time_position: 110 }, 99, 100000), 0);
     assert.equal(positionAgeSeconds({ time_position: 95 }, 99, 900000), MAX_EXTRAPOLATION_SECONDS);
 });
+
+test('viewport history survives a return pan, filters by observation age and evicts old views', async () => {
+    const { createViewportHistory } = await import('../src/utils/trackUtils.js');
+    const history = createViewportHistory(2);
+    const bounds = { lat_min: 49, lat_max: 52, lon_min: 8, lon_max: 10 };
+    const flight = { icao24: 'abc123', latitude: 51, longitude: 9, time_position: 900 };
+    const first = { sourceTimestampSec: 1000, flights: [flight] };
+    history.remember('A', first);
+    history.remember('B', { ...first, flights: [{ ...flight, longitude: 55 }] });
+    history.remember('A', { flights: [], unavailable: true });
+    assert.equal(history.lookup(bounds, 1100).flights[0].icao24, flight.icao24);
+    assert.equal(history.lookup(bounds, 1250), null);
+    history.remember('C', { ...first, flights: [{ ...flight, longitude: 20 }] });
+    assert.equal(history.lookup(bounds, 1100), null);
+});

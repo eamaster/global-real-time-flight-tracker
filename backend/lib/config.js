@@ -110,7 +110,8 @@ function readConfig(env = {}, { worker = false } = {}) {
         detailTimeoutMs: positive(env.DETAIL_TIMEOUT_MS, DEFAULT_DETAIL_TIMEOUT_MS),
         bboxCacheTtlMs: positive(env.BBOX_CACHE_TTL_MS, BBOX_CACHE_TTL_MS),
         tileCacheTtlMs: positive(env.TILE_CACHE_TTL_MS, TILE_CACHE_TTL_MS),
-        staleGraceTtlMs: positive(env.STALE_GRACE_TTL_MS, STALE_GRACE_TTL_MS),
+        staleGraceTtlMs: positive(env.STALE_GRACE_TTL_MS, worker && env.ADSB_LOL_API_KEY
+            ? MAX_POSITION_AGE_S * 1000 - TILE_CACHE_TTL_MS : STALE_GRACE_TTL_MS),
         tokenRefreshBufferMs: positive(env.TOKEN_REFRESH_BUFFER_MS, TOKEN_REFRESH_BUFFER_MS),
         preferAdsbPrimary: env.ADSB_PRIMARY === undefined ? worker : env.ADSB_PRIMARY === 'true',
         coalesceRequests: !worker,

@@ -281,13 +281,14 @@ function createFlightService(options = {}) {
         try {
             const authenticated = config.adsbApiKey && url.startsWith(ADSB_LOL_BASE + '/v2/');
             const budget = authenticated && config.feedBudget;
-            if (budget && !await budget.reserve()) {
+            const { firstCoverage = false, ...requestInit } = init;
+            if (budget && !await budget.reserve(Date.now(), firstCoverage)) {
                 throw Object.assign(new Error('Feed budget reserved'), { code: 'rate_limit_cooldown' });
             }
             if (controller.signal.aborted) throw controller.signal.reason;
             const response = await fetchImpl(url, {
                 ...(authenticated ? { redirect: 'manual' } : {}),
-                ...init,
+                ...requestInit,
                 headers: {
                     Accept: 'application/json',
                     'User-Agent': USER_AGENT,
@@ -490,7 +491,7 @@ function createFlightService(options = {}) {
         return { snapshot, fresh: remaining > 0 };
     };
 
-    const fetchAdsbTile = async (tile, ctx = null, budgetMs = adsbTimeoutMs) => {
+    const fetchAdsbTile = async (tile, ctx = null, budgetMs = adsbTimeoutMs, firstCoverage = false) => {
         const cached = tileCache.get(tile.key);
         if (cached) return { ...cached, issues: [] };
 
@@ -499,7 +500,7 @@ function createFlightService(options = {}) {
             const tileIssues = [];
             const restored = await restoreTile(tile.key);
             if (restored?.fresh) return { ...restored.snapshot, issues: tileIssues };
-            const persistedStale = restored?.snapshot;
+            const persistedStale = tileCache.getStale(tile.key) || restored?.snapshot;
             const prevKvWrittenAt = Number(persistedStale?.kvWrittenAt) || 0;
 
             const effectiveBudget = deadlineAt - Date.now();
@@ -527,7 +528,7 @@ function createFlightService(options = {}) {
                 try {
                     const payload = await fetchJsonWithTimeout(
                         provider.buildUrl(tile),
-                        { headers: provider.headers },
+                        { headers: provider.headers, firstCoverage: firstCoverage && !persistedStale },
                         attemptTimeout
                     );
                     const aircraft = provider.extractAircraft(payload);
@@ -551,7 +552,7 @@ function createFlightService(options = {}) {
                 }
             }
 
-            const stale = tileCache.getStale(tile.key) || persistedStale;
+            const stale = persistedStale;
             if (stale) {
                 return { ...stale, stale: true, issues: tileIssues };
             }
@@ -594,7 +595,7 @@ function createFlightService(options = {}) {
                 // Still consume warm hits if the first provider exhausted the budget.
                 if (remainingMs < MIN_REMAINING_BUDGET_MS && !tileCache.get(tile.key)) continue;
                 try {
-                    const value = await fetchAdsbTile(tile, ctx, remainingMs);
+                    const value = await fetchAdsbTile(tile, ctx, remainingMs, tiles.length === 0 && !macroRescue);
                     tiles.push(value);
                     if (Array.isArray(value.issues)) issues.push(...value.issues);
                 } catch (reason) {
@@ -693,6 +694,10 @@ function createFlightService(options = {}) {
                     const data = await load(bbox, issues, plan, ctx);
                     if (!data) continue;
                     if (data._stale && data._meta.tilesSucceeded === 0) {
+                        // Return usable observations without waiting for another provider timeout.
+                        if (config.adsbApiKey && data.flights.length) {
+                            return { status: 200, body: data, cacheHit: true };
+                        }
                         staleTiles = data;
                         continue;
                     }
@@ -714,9 +719,13 @@ function createFlightService(options = {}) {
             }
             if (staleTiles) return { status: 200, body: staleTiles, cacheHit: true };
             console.warn(JSON.stringify({ event: 'flight_sources_unavailable', upstreamFailures: issues }));
+            const retryAfterMs = (config.feedBudget?.retryAt?.() || 0) - Date.now();
             const unavailable = flightPayload({
                 flights: [], _fallback: false, timestamp: Date.now(),
-                _meta: { coverageMode: plan.mode, sourceTimestamp: null },
+                _meta: {
+                    coverageMode: plan.mode, sourceTimestamp: null,
+                    ...(retryAfterMs > 0 ? { retryAfterMs } : {}),
+                },
             }, 'unavailable', issues);
             return { status: 200, body: unavailable, cacheHit: false };
         });
