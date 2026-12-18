@@ -36,6 +36,7 @@ import {
 } from '../utils/trackUtils';
 import { fetchApiWithFailover, isCallerAbortError } from '../utils/apiClient';
 import { buildFlightPopupHtml } from '../utils/popupBuilder';
+import FlightDetails from './FlightDetails';
 import './FlightMap.css';
 
 mapboxgl.accessToken = MAPBOX_TOKEN;
@@ -45,9 +46,11 @@ const FlightMap = ({
     apiBaseUrl,
     sourceTimestampSec,
     selectedAircraft,
+    selectedLabel,
     onSelectAircraft,
     onBoundsChange,
     mapActionsRef,
+    children,
 }) => {
     const mapContainer = useRef(null);
     const map = useRef(null);
@@ -62,14 +65,14 @@ const FlightMap = ({
     const onBoundsChangeRef = useRef(onBoundsChange);
     const onSelectAircraftRef = useRef(onSelectAircraft);
 
-    const currentPopup = useRef(null);
+    const telemetryRef = useRef(null);
+    const [telemetry, setTelemetry] = useState('');
     const detailAbortRef = useRef(null);
     const selectedFlightIcao = useRef(null);
     const selectedFlightInfoCache = useRef(null);
     const baseTrailCoordinates = useRef([]);
     const liveTrailCoordinates = useRef([]);
     const apiTrailWaypointCount = useRef(0);
-    const suppressPopupCloseClear = useRef(false);
 
     apiBaseUrlRef.current = apiBaseUrl;
     onBoundsChangeRef.current = onBoundsChange;
@@ -126,23 +129,32 @@ const FlightMap = ({
         source.setData(buildTrailGeoJson(coordinates));
     }, []);
 
-    const updateTrailStatusInPopup = useCallback(() => {
-        if (!currentPopup.current?.isOpen()) return;
-        const container = currentPopup.current.getElement();
-        const statusWrap = container?.querySelector('[data-trail-status]');
-        const statusText = container?.querySelector('[data-trail-text]');
+    const readTrailStatus = useCallback(() => ({
+        liveWaypointCount: liveTrailCoordinates.current.length,
+        apiWaypointCount: apiTrailWaypointCount.current,
+    }), []);
+
+    const updateTrailStatus = useCallback(() => {
+        const container = telemetryRef.current;
+        if (!container) return;
+        const statusWrap = container.querySelector('[data-trail-status]');
+        const statusText = container.querySelector('[data-trail-text]');
         if (!statusWrap || !statusText) return;
 
-        const status = {
-            liveWaypointCount: liveTrailCoordinates.current.length,
-            apiWaypointCount: apiTrailWaypointCount.current,
-        };
+        const status = readTrailStatus();
         statusWrap.className = trailStatusClass(status);
         statusText.textContent = getTrailStatusMessage(status);
-    }, []);
+    }, [readTrailStatus]);
 
-    // Open and enrich popup + live trajectory for a clicked/searched flight (race-condition safe)
-    const showEnhancedPopup = useCallback(async (flight) => {
+    const updateTelemetry = useCallback((flight) => {
+        setTelemetry(buildFlightPopupHtml(flight, {
+            flightInfo: selectedFlightInfoCache.current,
+            loadingRoute: selectedFlightInfoCache.current === undefined,
+            trailStatus: readTrailStatus(),
+        }));
+    }, [readTrailStatus]);
+
+    const showFlightDetails = useCallback(async (flight) => {
         const icao = normalizeIcao24(flight?.icao24);
         if (!icao || !map.current) return;
 
@@ -153,14 +165,8 @@ const FlightMap = ({
         detailAbortRef.current = detailController;
 
         selectedFlightIcao.current = icao;
-        selectedFlightInfoCache.current = null;
+        selectedFlightInfoCache.current = undefined;
         apiTrailWaypointCount.current = 0;
-
-        if (currentPopup.current) {
-            suppressPopupCloseClear.current = true;
-            currentPopup.current.remove();
-            suppressPopupCloseClear.current = false;
-        }
 
         const nowMs = Date.now();
         const kinematicEntry = kinematicStatesRef.current.get(icao);
@@ -184,36 +190,7 @@ const FlightMap = ({
         lastTrailSyncMsRef.current = nowMs;
         setFlightTrailOnMap(initialTrail);
 
-        const initialTrailStatus = {
-            apiWaypointCount: 0,
-            liveWaypointCount: initialTrail.length,
-        };
-
-        // closeOnClick: false avoids Mapbox GL v3 layer-click races that immediately close & clear trails
-        const popup = new mapboxgl.Popup({
-            offset: 18,
-            closeButton: true,
-            closeOnClick: false,
-            maxWidth: '340px',
-            className: 'aviation-mapbox-popup',
-        })
-            .setLngLat([livePos.longitude, livePos.latitude])
-            .setHTML(buildFlightPopupHtml(flight, { loadingRoute: true, trailStatus: initialTrailStatus }))
-            .addTo(map.current);
-
-        currentPopup.current = popup;
-
-        popup.on('close', () => {
-            if (suppressPopupCloseClear.current) return;
-            detailAbortRef.current?.abort();
-            selectedFlightIcao.current = null;
-            selectedFlightInfoCache.current = null;
-            baseTrailCoordinates.current = [];
-            liveTrailCoordinates.current = [];
-            apiTrailWaypointCount.current = 0;
-            clearTrailOnMap();
-            onSelectAircraftRef.current?.(null);
-        });
+        updateTelemetry(flight);
 
         try {
             const requestOptions = {
@@ -257,36 +234,20 @@ const FlightMap = ({
             liveTrailCoordinates.current = fullLiveTrail;
             setFlightTrailOnMap(fullLiveTrail);
 
-            const trailStatus = {
-                apiWaypointCount: apiCoordinates.length,
-                liveWaypointCount: fullLiveTrail.length,
-            };
-
-            if (currentPopup.current?.isOpen()) {
-                currentPopup.current.setHTML(
-                    buildFlightPopupHtml(latestFlight, {
-                        flightInfo,
-                        loadingRoute: false,
-                        trailStatus,
-                    })
-                );
-            }
+            updateTelemetry(latestFlight);
         } catch (err) {
             if (isCallerAbortError(err, detailController.signal)) return;
         }
-    }, [clearTrailOnMap, evaluateKinematicState, setFlightTrailOnMap]);
+    }, [evaluateKinematicState, setFlightTrailOnMap, updateTelemetry]);
 
-    const showEnhancedPopupRef = useRef(showEnhancedPopup);
-    showEnhancedPopupRef.current = showEnhancedPopup;
+    const showFlightDetailsRef = useRef(showFlightDetails);
+    showFlightDetailsRef.current = showFlightDetails;
 
-    // Expose imperative map actions (resetView, focusFlight, closePopup) to parent
+    // Expose imperative map actions (resetView, focusFlight) to parent
     useEffect(() => {
         if (!mapActionsRef) return;
         mapActionsRef.current = {
             resetView: () => {
-                if (currentPopup.current) {
-                    currentPopup.current.remove();
-                }
                 map.current?.flyTo({
                     center: [DEFAULT_CENTER.lng, DEFAULT_CENTER.lat],
                     zoom: DEFAULT_ZOOM,
@@ -303,12 +264,7 @@ const FlightMap = ({
                     zoom: targetZoom,
                     duration: 1500,
                 });
-                showEnhancedPopupRef.current?.(flight);
-            },
-            closePopup: () => {
-                if (currentPopup.current) {
-                    currentPopup.current.remove();
-                }
+                showFlightDetailsRef.current?.(flight);
             },
         };
     }, [mapActionsRef]);
@@ -330,6 +286,18 @@ const FlightMap = ({
         });
 
         map.current = instance;
+        // The details panel and wrapping navigation can resize the map without a window resize.
+        const observer = new ResizeObserver(() => {
+            const active = kinematicStatesRef.current.get(selectedFlightIcao.current);
+            const position = active && evaluateKinematicState(active, Date.now());
+            const point = position && [position.longitude, position.latitude];
+            const keepVisible = point && !instance.isMoving() && instance.getBounds().contains(point);
+            instance.resize();
+            if (keepVisible && !instance.getBounds().contains(point)) {
+                instance.setCenter(point);
+            }
+        });
+        observer.observe(mapContainer.current);
 
         const readAndEmitBounds = () => {
             if (!map.current) return;
@@ -459,12 +427,13 @@ const FlightMap = ({
             if (boundsDebounceTimer) clearTimeout(boundsDebounceTimer);
             if (animationTimerRef.current) clearInterval(animationTimerRef.current);
             detailAbortRef.current?.abort();
+            observer.disconnect();
             instance.remove();
             map.current = null;
         };
-    }, []);
+    }, [evaluateKinematicState]);
 
-    // Unified map click handler: selects marker on hit, dismisses popup on empty map background click
+    // Unified map click handler: selects marker on hit, dismisses details on empty map background click
     useEffect(() => {
         if (!isMapLoaded || !map.current) return;
 
@@ -479,10 +448,10 @@ const FlightMap = ({
                 );
                 if (flight) {
                     onSelectAircraftRef.current?.(flight.icao24, flight.callsign || flight.icao24);
-                    showEnhancedPopupRef.current?.(flight);
+                    showFlightDetailsRef.current?.(flight);
                 }
-            } else if (currentPopup.current?.isOpen()) {
-                currentPopup.current.remove();
+            } else if (selectedFlightIcao.current) {
+                onSelectAircraftRef.current?.(null);
             }
         };
 
@@ -511,10 +480,11 @@ const FlightMap = ({
             1,
         ]);
 
-        if (!normalizedSelected && currentPopup.current?.isOpen()) {
-            suppressPopupCloseClear.current = true;
-            currentPopup.current.remove();
-            suppressPopupCloseClear.current = false;
+        if (!normalizedSelected && selectedFlightIcao.current) {
+            detailAbortRef.current?.abort();
+            setTelemetry('');
+            selectedFlightInfoCache.current = null;
+            apiTrailWaypointCount.current = 0;
             selectedFlightIcao.current = null;
             baseTrailCoordinates.current = [];
             liveTrailCoordinates.current = [];
@@ -593,7 +563,7 @@ const FlightMap = ({
 
         kinematicStatesRef.current = nextStates;
 
-        // Refresh open popup & authoritative trail history when active flight receives new poll data
+        // Refresh details & authoritative trail history when active flight receives new poll data
         const activeIcao = selectedFlightIcao.current;
         if (activeIcao && nextStates.has(activeIcao)) {
             const activeEntry = nextStates.get(activeIcao);
@@ -619,24 +589,11 @@ const FlightMap = ({
             );
             setFlightTrailOnMap(liveTrailCoordinates.current);
 
-            if (currentPopup.current?.isOpen()) {
-                currentPopup.current.setHTML(
-                    buildFlightPopupHtml(activeFlight, {
-                        flightInfo: selectedFlightInfoCache.current,
-                        loadingRoute: false,
-                        trailStatus: {
-                            apiWaypointCount: apiTrailWaypointCount.current,
-                            liveWaypointCount: liveTrailCoordinates.current.length,
-                        },
-                    })
-                );
-            } else {
-                updateTrailStatusInPopup();
-            }
+            updateTelemetry(activeFlight);
         }
-    }, [flights, sourceTimestampSec, isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTrailStatusInPopup]);
+    }, [flights, sourceTimestampSec, isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTelemetry]);
 
-    // Throttled 20 Hz kinematic render loop — moves symbols, anchors popup, and extends live trail tip
+    // Throttled 20 Hz kinematic render loop — moves symbols, and extends live trail tip
     useEffect(() => {
         if (!isMapLoaded || !map.current) return;
 
@@ -670,10 +627,6 @@ const FlightMap = ({
                 });
 
                 if (activeIcao === icao) {
-                    if (currentPopup.current?.isOpen()) {
-                        currentPopup.current.setLngLat([pos.longitude, pos.latitude]);
-                    }
-
                     // Smoothly extend the live trail tip up to the moving aircraft every TRAIL_HEAD_SYNC_MS
                     if (
                         baseTrailCoordinates.current.length > 0 &&
@@ -686,7 +639,7 @@ const FlightMap = ({
                         );
                         liveTrailCoordinates.current = updatedLive;
                         setFlightTrailOnMap(updatedLive);
-                        updateTrailStatusInPopup();
+                        updateTrailStatus();
                     }
                 }
             });
@@ -707,12 +660,21 @@ const FlightMap = ({
                 clearInterval(animationTimerRef.current);
             }
         };
-    }, [isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTrailStatusInPopup]);
+    }, [isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTrailStatus]);
 
     return (
-        <div className="flight-map-wrapper">
-            <div ref={mapContainer} className="map-container" />
-        </div>
+        <>
+            <div className="flight-map-wrapper">
+                <div ref={mapContainer} className="map-container" />
+            </div>
+            {selectedAircraft && telemetry && (
+                <FlightDetails key={selectedAircraft} label={selectedLabel || selectedAircraft}
+                    telemetry={telemetry} telemetryRef={telemetryRef}
+                    onClose={() => onSelectAircraft(null)}>
+                    {children}
+                </FlightDetails>
+            )}
+        </>
     );
 };
 

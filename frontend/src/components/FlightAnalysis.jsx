@@ -47,7 +47,9 @@ export default function FlightAnalysis({ flight, apiBaseUrl }) {
     }
 
     return (
-        <details className="flight-analysis">
+        <details className="flight-analysis" onToggle={({ currentTarget }) => {
+            if (currentTarget.open) currentTarget.scrollIntoView({ block: 'nearest' });
+        }}>
             <summary>Movement analysis</summary>
             {valid ? (
                 <>
@@ -58,7 +60,7 @@ export default function FlightAnalysis({ flight, apiBaseUrl }) {
                     </button>
                 </>
             ) : <p>A recent position, ground speed and heading are required.</p>}
-            {result?.summary && <p className="flight-analysis-summary">{result.summary}</p>}
+            {result?.summary && <p role="status" className="flight-analysis-summary">{result.summary}</p>}
         </details>
     );
 }

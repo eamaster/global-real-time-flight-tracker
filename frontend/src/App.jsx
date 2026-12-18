@@ -303,7 +303,6 @@ const App = () => {
     const handleClearSelection = useCallback(() => {
         setSelectedAircraft(null);
         setSelectedLabel(null);
-        mapActionsRef.current?.closePopup();
     }, []);
 
     const handleResetView = useCallback(() => {
@@ -492,16 +491,18 @@ const App = () => {
                     )}
                 </div>
 
-                {analysisFlight && <FlightAnalysis key={selectedAircraft} flight={analysisFlight} apiBaseUrl={activeApiUrl} />}
                 <FlightMap
                     flights={flights}
                     apiBaseUrl={activeApiUrl}
                     sourceTimestampSec={sourceTimestampSec}
                     selectedAircraft={selectedAircraft}
+                    selectedLabel={selectedLabel}
                     onSelectAircraft={handleSelectAircraftFromMap}
                     onBoundsChange={handleBoundsChange}
                     mapActionsRef={mapActionsRef}
-                />
+                >
+                    {analysisFlight && <FlightAnalysis flight={analysisFlight} apiBaseUrl={activeApiUrl} />}
+                </FlightMap>
             </main>
         </div>
     );
