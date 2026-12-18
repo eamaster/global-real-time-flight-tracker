@@ -206,7 +206,7 @@ test('offline storage keeps the last live snapshot when stale data, simulation, 
     t.after(() => previous ? Object.defineProperty(globalThis, 'localStorage', previous) : delete globalThis.localStorage);
     assert.equal(loadOfflineSnapshot(), null);
     const live = { flights: [{ icao24: 'aabbcc' }], sourceTimestampSec: 123 };
-    saveOfflineSnapshot(live);
+    saveOfflineSnapshot({ ...live, flights: [{ ...live.flights[0], sensors: [1, 2], registration: 'TEST' }] });
     saveOfflineSnapshot({ ...live, sourceTimestampSec: 124, isStale: true });
     saveOfflineSnapshot({ ...live, sourceTimestampSec: 125, isSimulated: true });
     saveOfflineSnapshot({ ...live, sourceTimestampSec: 126, flights: [] });

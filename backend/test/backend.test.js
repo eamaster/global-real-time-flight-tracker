@@ -62,7 +62,7 @@ test('flightUtils.computeAdsbQueryTiles caps provider radius at 250 nautical mil
     assert.equal(localPlan.tiles.length, 1);
     assert.ok(localPlan.tiles[0].radiusNm <= flightUtils.ADSB_LOL_MAX_RADIUS_NM);
 
-    // Regional views align to curated macro hubs inside bbox (1-2 bounded 250nm tiles) to maximize edge cache sharing.
+    // Regional views align to curated macro hubs inside bbox (bounded 250nm tiles) to maximize edge cache sharing.
     const mediumRegionalPlan = flightUtils.computeAdsbQueryTiles(46, 54, 4, 16);
     assert.equal(mediumRegionalPlan.mode, 'regional');
     assert.ok(mediumRegionalPlan.tiles.length >= 1 && mediumRegionalPlan.tiles.length <= flightUtils.MAX_ADSB_TILES);
@@ -71,7 +71,7 @@ test('flightUtils.computeAdsbQueryTiles caps provider radius at 250 nautical mil
     // Continental Europe retains the same provider radius cap and shares macro keys with global overview.
     const continentalPlan = flightUtils.computeAdsbQueryTiles(38, 60, -8, 28);
     assert.equal(continentalPlan.mode, 'regional');
-    assert.equal(continentalPlan.tiles.length, 2);
+    assert.equal(continentalPlan.tiles.length, flightUtils.MAX_ADSB_TILES);
     assert.ok(continentalPlan.tiles.some((t) => t.key === 'macro:eu-west'));
     assert.ok(continentalPlan.tiles.every((t) => t.radiusNm <= flightUtils.ADSB_LOL_MAX_DIST_NM));
 
@@ -581,7 +581,7 @@ test('ADS-B failover uses adsb.fi v3 on 429, serves cross-isolate edge stale fal
     assert.equal(staleFallback.body._stale, true);
     assert.equal(staleFallback.body.flights.length, 1);
 
-    // 4. Regional 2-tile query fetches tiles sequentially (no concurrent burst to adsb.lol)
+    // 4. Regional multi-tile query fetches tiles sequentially (no concurrent burst to adsb.lol)
     let activeFetches = 0;
     let maxConcurrent = 0;
     let adsbFiCount = 0;
@@ -730,8 +730,8 @@ test('a dense first region cannot crowd out the second, even at the payload cap'
     const [first, second] = await Promise.all([service.getFlights(europe), service.getFlights(europe)]);
     assert.equal(first.body.flights.length, flightUtils.MAX_RETURNED_FLIGHTS);
     assert.ok(second.body.flights.some(f => f.longitude === 21));
-    assert.equal(first.body._meta.tilesSucceeded, 2);
-    assert.equal(calls, 2);
+    assert.equal(first.body._meta.tilesSucceeded, flightUtils.MAX_ADSB_TILES);
+    assert.equal(calls, flightUtils.MAX_ADSB_TILES);
 });
 
 test('one-hub and hub-free views fill the remaining geographic budget without duplicate keys', () => {
@@ -788,6 +788,77 @@ test('a missing region is marked partial and retried without reloading the warm 
     assert.equal(partial.body._stale, false);
     const recovered = await service.getFlights(europe);
     assert.equal(recovered.body._meta.partial, false);
-    assert.equal(recovered.body._meta.tilesSucceeded, 2);
-    assert.equal(calls, 3);
+    assert.equal(recovered.body._meta.tilesSucceeded, flightUtils.MAX_ADSB_TILES);
+    assert.equal(calls, flightUtils.MAX_ADSB_TILES + 1);
+});
+
+test('dense live and persisted local tiles keep all eligible aircraft beyond the legacy cap', async () => {
+    const ac = Array.from({ length: 1300 }, (_, i) => ({
+        ...samplePlane, hex: (0x400000 + i).toString(16), lat: 51, lon: 9,
+    }));
+    const storage = new Map();
+    let calls = 0;
+    const options = {
+        preferAdsbPrimary: true,
+        kvStore: {
+            get: async key => storage.has(key) ? JSON.parse(storage.get(key)) : null,
+            put: async (key, value) => storage.set(key, value),
+        },
+        fetchImpl: async () => {
+            calls++;
+            return Response.json({ ac: [...ac, ac[0], { ...ac[1], hex: 'fffffe', alt_baro: 'ground' }] });
+        },
+    };
+    for (let isolate = 0; isolate < 2; isolate++) {
+        const { body } = await createFlightService(options).getFlights(regressionBbox);
+        assert.equal(body.flights.length, ac.length);
+        assert.equal(new Set(body.flights.map(f => f.icao24)).size, ac.length);
+        assert.equal(body.isSimulated, false);
+    }
+    assert.equal(calls, 1);
+});
+
+test('regional coverage shares capacity between separate areas and honors lower deployment budgets', async () => {
+    const { readConfig } = require('../lib/config');
+    for (const env of [{}, { MAX_ADSB_TILES: '2', MAX_RETURNED_FLIGHTS: '901' }]) {
+        const config = readConfig(env);
+        let calls = 0;
+        const service = createFlightService({
+            ...config, preferAdsbPrimary: true,
+            fetchImpl: async url => {
+                const [, lat, lon] = url.match(/lat\/([\d.-]+)\/lon\/([\d.-]+)/);
+                const start = 0x500000 + calls++ * 1000;
+                const ac = Array.from({ length: 900 }, (_, i) => ({
+                    ...samplePlane, lat: Number(lat), lon: Number(lon), hex: (start + i).toString(16),
+                }));
+                return Response.json({ ac });
+            },
+        });
+        const { body } = await service.getFlights(europe);
+        const counts = new Map();
+        for (const f of body.flights) {
+            const region = [f.latitude, f.longitude].join(':');
+            counts.set(region, (counts.get(region) || 0) + 1);
+        }
+        assert.equal(calls, config.maxTiles);
+        assert.equal(counts.size, calls);
+        assert.equal(body.flights.length, config.maxFlights);
+        assert.ok(Math.max(...counts.values()) - Math.min(...counts.values()) <= 1);
+    }
+    const invalid = readConfig({ MAX_ADSB_TILES: '-1', MAX_RETURNED_FLIGHTS: '9999999' });
+    assert.equal(invalid.maxTiles, flightUtils.MAX_ADSB_TILES);
+    assert.equal(invalid.maxFlights, flightUtils.MAX_RETURNED_FLIGHTS);
+});
+
+test('OpenSky uses the same deployment budget and keeps genuine traffic above 450', async () => {
+    const { states: [sample] } = await openSkySnapshot().json();
+    const states = Array.from({ length: 1200 }, (_, i) => [(0x400000 + i).toString(16), ...sample.slice(1)]);
+    const service = createFlightService({
+        preferAdsbPrimary: false, maxFlights: 1000,
+        fetchImpl: async () => Response.json({ states, time: regressionTime }),
+    });
+    const { body } = await service.getFlights(regressionBbox);
+    assert.equal(body.source, 'opensky');
+    assert.equal(body.flights.length, 1000);
+    assert.equal(body.isSimulated, false);
 });

@@ -14,7 +14,9 @@ export function saveOfflineSnapshot(snapshot) {
     try {
         localStorage.setItem(key, JSON.stringify({
             sourceTimestampSec: snapshot.sourceTimestampSec,
-            flights: snapshot.flights,
+            // Persist only what the offline table displays, even for dense views.
+            flights: snapshot.flights.map(({ icao24, callsign, latitude, longitude, altitude_ft, baro_altitude, geo_altitude }) =>
+                ({ icao24, callsign, latitude, longitude, altitude_ft, baro_altitude, geo_altitude })),
         }));
     } catch {
         // Private browsing or a full storage quota can disable snapshot persistence.

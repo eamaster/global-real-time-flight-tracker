@@ -271,7 +271,7 @@ const bboxCenterAndRadiusNm = (minLat, maxLat, minLon, maxLon) => {
 };
 
 // One circle locally. Larger views sample distinct areas within the shared tile budget.
-const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
+const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon, maxTiles = MAX_ADSB_TILES) => {
     const width = Math.abs(maxLon - minLon);
     const height = Math.abs(maxLat - minLat);
     const centerLat = (minLat + maxLat) / 2;
@@ -295,31 +295,40 @@ const computeAdsbQueryTiles = (minLat, maxLat, minLon, maxLon) => {
         };
     }
 
-    // Prefer reusable hub keys. Fill uncovered space along the physically longer axis
-    // when the view has too few hubs, including areas outside the curated corridors.
+    // Reuse shared corridors first. Sample both axes when a single strip
+    // would leave the northern or southern part of the viewport uncovered.
     const distance = (a, b) => greatCircleDistanceNm(a.lat, a.lon, b.lat, b.lon);
     const center = { lat: centerLat, lon: centerLon };
     const hubs = GLOBAL_MACRO_SECTORS
         .filter(s => s.lat >= minLat && s.lat <= maxLat && s.lon >= minLon && s.lon <= maxLon)
-        .sort((a, b) => distance(center, a) - distance(center, b));
+        .map(({ id, lat, lon, radiusNm }) => ({ key: `macro:${id}`, lat, lon, radiusNm }));
     const tiles = [];
-    const horizontal = width * Math.cos(centerLat * Math.PI / 180) >= height;
-    const candidates = Array.from({ length: MAX_ADSB_TILES }, (_, index) => {
-        const fraction = (index + 0.5) / MAX_ADSB_TILES;
-        const lat = Math.round(horizontal ? centerLat : minLat + height * fraction);
-        const lon = Math.round(horizontal ? minLon + width * fraction : centerLon);
-        return { key: `reg:${lat}:${lon}:${ADSB_LOL_MAX_RADIUS_NM}`, lat, lon, radiusNm: ADSB_LOL_MAX_RADIUS_NM };
-    });
-    for (const sector of hubs) {
-        if (tiles.length === MAX_ADSB_TILES) break;
-        tiles.push({ key: `macro:${sector.id}`, lat: sector.lat, lon: sector.lon, radiusNm: sector.radiusNm });
-    }
-    if (tiles.length && tiles.length < MAX_ADSB_TILES) {
-        candidates.sort((a, b) => distance(tiles[0], b) - distance(tiles[0], a));
-    }
-    for (const candidate of candidates) {
-        if (tiles.length === MAX_ADSB_TILES) break;
-        if (tiles.every(tile => distance(tile, candidate) >= tile.radiusNm / 2)) tiles.push(candidate);
+    const fill = candidates => {
+        while (tiles.length < maxTiles && candidates.length) {
+            // Start near the viewer, then maximize distance from every chosen center.
+            const score = point => tiles.length
+                ? Math.min(...tiles.map(tile => distance(tile, point)))
+                : -distance(center, point);
+            candidates.sort((a, b) => score(b) - score(a));
+            const next = candidates.shift();
+            if (tiles.length && score(next) < next.radiusNm / 2) break;
+            tiles.push(next);
+        }
+    };
+    fill(hubs);
+    if (tiles.length < maxTiles) {
+        const aspect = width * Math.cos(centerLat * Math.PI / 180) / height;
+        const columns = Math.min(maxTiles, Math.max(1, Math.round(Math.sqrt(maxTiles * aspect))));
+        const rows = Math.ceil(maxTiles / columns);
+        const candidates = [];
+        for (let row = 0; row < rows; row++) {
+            for (let col = 0; col < columns; col++) {
+                const lat = Math.round(minLat + height * (row + 0.5) / rows);
+                const lon = Math.round(minLon + width * (col + 0.5) / columns);
+                candidates.push({ key: `reg:${lat}:${lon}:${ADSB_LOL_MAX_RADIUS_NM}`, lat, lon, radiusNm: ADSB_LOL_MAX_RADIUS_NM });
+            }
+        }
+        fill(candidates);
     }
     return { mode: overview ? 'overview' : 'regional', tiles };
 };
@@ -466,16 +475,16 @@ const compareFlightPriority = (a, b) => {
 };
 
 // Share the payload budget across regions, letting busy regions use spare slots.
-const sampleTiles = (groups) => {
-    if (groups.length === 1) return dedupeAndLimitFlights(groups[0]);
+const sampleTiles = (groups, limit) => {
+    if (groups.length === 1) return dedupeAndLimitFlights(groups[0], limit);
     const newest = newestByIcao(groups.flat());
-    if (newest.size <= MAX_RETURNED_FLIGHTS) return [...newest.values()];
+    if (newest.size <= limit) return [...newest.values()];
     const ranked = groups.map(group => group.filter(f => newest.get(f.icao24) === f).sort(compareFlightPriority));
     const result = [];
-    for (let index = 0; result.length < MAX_RETURNED_FLIGHTS; index++) {
+    for (let index = 0; result.length < limit; index++) {
         for (const region of ranked) {
             if (region[index]) result.push(region[index]);
-            if (result.length === MAX_RETURNED_FLIGHTS) break;
+            if (result.length === limit) break;
         }
     }
     return result;
@@ -599,7 +608,7 @@ const parseAdsbTraceToTrack = (icao24, fullPayload, recentPayload = null) => {
  */
 const buildAdsbLolResponse = (tiles, minLat, maxLat, minLon, maxLon, extraMeta = {}) => {
     const now = Math.floor(Date.now() / 1000);
-    // Fast pre-filter before full object allocation to keep Worker CPU < 3ms on dense sectors
+    // Filter before allocating enriched telemetry for dense sectors.
     const isAirborneInBbox = (ac) => {
         if (!ac || ac.alt_baro === 'ground' || ac.alt_baro === 0) return false;
         if (typeof ac.alt_baro === 'number' && ac.alt_baro < 100) return false;
@@ -617,7 +626,7 @@ const buildAdsbLolResponse = (tiles, minLat, maxLat, minLon, maxLon, extraMeta =
             .map(ac => adsbLolToFlightObject(ac, tile.timestamp));
         return filterFlightObjects(transformed, now).flights;
     });
-    const flights = sampleTiles(groups);
+    const flights = sampleTiles(groups, extraMeta.maxFlights ?? MAX_RETURNED_FLIGHTS);
 
     return {
         flights,
