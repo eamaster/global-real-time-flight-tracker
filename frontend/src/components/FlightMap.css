@@ -1,5 +1,5 @@
 .flight-map-wrapper {
-  flex: 1;
+  grid-area: map;
   min-width: 0;
   min-height: 0;
   position: relative;
@@ -14,63 +14,99 @@
   outline: none;
 }
 
-/* ==========================================================================
-   Aviation Telemetry Popup Card
-   ========================================================================== */
-.aviation-mapbox-popup.mapboxgl-popup {
-  max-width: 340px !important;
-  z-index: 850;
+/* One scroll area keeps telemetry and analysis together as the map resizes. */
+.flight-details {
+  grid-area: details;
+  display: flex;
+  flex-direction: column;
+  inline-size: min(23rem, 42vw);
+  min-block-size: 0;
+  background: var(--bg-surface-elevated);
+  border-inline-start: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
-.aviation-mapbox-popup .mapboxgl-popup-content {
-  padding: 14px 15px;
-  border-radius: 12px;
-  background: rgba(15, 23, 42, 0.96);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(148, 163, 184, 0.25);
-  box-shadow: 0 14px 34px rgba(2, 6, 23, 0.65);
-  color: #f8fafc;
-  font-family: var(--font-sans);
+.flight-details header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 1rem .5rem;
+  border-block-end: 1px solid var(--border-subtle);
 }
 
-.aviation-mapbox-popup.mapboxgl-popup-anchor-bottom .mapboxgl-popup-tip {
-  border-top-color: rgba(15, 23, 42, 0.96);
+.flight-details h2 {
+  margin: 0;
+  font-size: .95rem;
 }
 
-.aviation-mapbox-popup.mapboxgl-popup-anchor-top .mapboxgl-popup-tip {
-  border-bottom-color: rgba(15, 23, 42, 0.96);
+.flight-details button {
+  min-block-size: 44px;
+  min-inline-size: 44px;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  cursor: pointer;
 }
 
-.aviation-mapbox-popup.mapboxgl-popup-anchor-left .mapboxgl-popup-tip {
-  border-right-color: rgba(15, 23, 42, 0.96);
+.flight-details button:hover:not(:disabled) {
+  background: var(--bg-surface);
+  color: var(--text-primary);
 }
 
-.aviation-mapbox-popup.mapboxgl-popup-anchor-right .mapboxgl-popup-tip {
-  border-left-color: rgba(15, 23, 42, 0.96);
+.flight-details :focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
 }
 
-.aviation-mapbox-popup .mapboxgl-popup-close-button {
-  top: 8px;
-  right: 8px;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  color: #94a3b8;
-  font-size: 18px;
-  line-height: 22px;
-  transition: background 0.15s ease, color 0.15s ease;
+.flight-details-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: .85rem;
+  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-width: thin;
 }
 
-.aviation-mapbox-popup .mapboxgl-popup-close-button:hover {
-  background: rgba(148, 163, 184, 0.16);
-  color: #f8fafc;
+.flight-analysis {
+  margin-block-start: .75rem;
+  border-block-start: 1px solid var(--border-strong);
+  font-size: .875rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.flight-analysis summary {
+  padding-block: .75rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.flight-analysis p {
+  margin: 0 0 .75rem;
+}
+
+.flight-analysis button {
+  padding-inline: .75rem;
+  border-color: var(--border-strong);
+  color: var(--accent-blue);
+}
+
+.flight-analysis button:disabled {
+  cursor: progress;
+}
+
+.flight-analysis .flight-analysis-summary {
+  margin-block-start: .75rem;
 }
 
 .flight-popup {
   font-size: 12.5px;
   line-height: 1.4;
-  min-width: 255px;
 }
 
 .popup-header {
@@ -78,7 +114,7 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  padding-right: 20px;
+  flex-wrap: wrap;
   margin-bottom: 6px;
 }
 
@@ -134,6 +170,7 @@
 
 .popup-route-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -167,7 +204,7 @@
 
 .popup-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
   gap: 6px;
   margin: 8px 0;
 }
@@ -271,12 +308,15 @@
   color: #93c5fd;
 }
 
-@media (max-width: 480px) {
-  .aviation-mapbox-popup.mapboxgl-popup {
-    max-width: min(310px, calc(100vw - 24px)) !important;
+/* Keep short landscape views side by side when both columns have room. */
+@media (max-width: 768px) and (orientation: portrait), (max-width: 32rem) {
+  .main-content:has(.flight-details) {
+    grid-template: "map" minmax(0, 1fr) "details" minmax(0, 1fr) / minmax(0, 1fr);
   }
 
-  .flight-popup {
-    min-width: 225px;
+  .flight-details {
+    inline-size: 100%;
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--border-strong);
   }
 }
