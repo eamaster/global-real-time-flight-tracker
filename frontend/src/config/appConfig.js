@@ -60,3 +60,15 @@ export const CORRECTION_BLEND_MS = 2_800;      // Smoothly blend poll correction
 
 export const FLIGHT_ANALYSIS_PATH = '/api/flight-analysis';
 export const ANALYSIS_REQUEST_TIMEOUT_MS = positive(env.VITE_ANALYSIS_REQUEST_TIMEOUT_MS, 15_000);
+
+// Reviewed public destinations only. Never infer a URL from a fork or private remote.
+export function projectLinks(repository, visibility, handle) {
+    return {
+        github: visibility === 'public' && typeof repository === "string" && /^[a-z0-9-]+\/[a-z0-9_-][a-z0-9_.-]*$/i.test(repository)
+            ? `https://github.com/${repository}` : null,
+        donation: handle === 'hesam_innovation'
+            ? `https://nowpayments.io/donation/${handle}` : null,
+    };
+}
+
+export const SUPPORT = projectLinks('eamaster/global-real-time-flight-tracker', 'public', 'hesam_innovation');

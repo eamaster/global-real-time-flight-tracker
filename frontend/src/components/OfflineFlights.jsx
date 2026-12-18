@@ -1,3 +1,4 @@
+import { SupportButton } from './ProjectSupport';
 import { formatAltitudeShort } from '../utils/trackUtils';
 import { loadOfflineSnapshot } from '../utils/offlineSnapshot';
 
@@ -6,6 +7,7 @@ export default function OfflineFlights() {
     return (
         <main className="offline-flights">
             <h1>Offline flight snapshot</h1>
+            <SupportButton />
             {snapshot ? (
                 <>
                     <p>{snapshot.flights.length} recorded aircraft · {new Date(snapshot.sourceTimestampSec * 1000).toLocaleString()}</p>

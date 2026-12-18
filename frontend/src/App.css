@@ -738,3 +738,67 @@
     background: #1e293b;
     color: inherit;
 }
+
+/* Project support */
+.support-trigger,
+#project-support :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--accent-blue);
+  background: var(--bg-surface);
+  font: 600 0.875rem/1.4 var(--font-sans);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+#project-support {
+  inline-size: min(26rem, 94vw);
+  max-block-size: 94dvh;
+  padding: clamp(12px, 4vw, 22px);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-lg);
+  font: 0.9rem/1.5 var(--font-sans);
+  overflow-wrap: anywhere;
+}
+
+#project-support::backdrop { background: rgb(2 6 23 / 72%); }
+#project-support header { display: flex; align-items: center; gap: 10px; }
+#project-support h2 { margin: 0; flex: 1; font-size: 1.18rem; color: var(--text-primary); }
+#project-support p { margin: 8px 0; }
+#project-support section { margin-block: 16px; }
+#project-support a,
+#project-support > button { inline-size: 100%; }
+#project-support button { background: transparent; color: var(--text-secondary); }
+#project-support .support-star a,
+#project-support [role="status"] { color: var(--accent-gold); }
+#project-support a[aria-disabled="true"] { cursor: default; color: var(--text-muted); }
+.support-trigger:hover,
+#project-support :is(button, a[href]):hover { border-color: currentColor; }
+.support-trigger:active,
+#project-support :is(button, a[href]):active { background: #334155; }
+.support-trigger:focus-visible,
+#project-support :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+@media (max-width: 1240px) {
+  .nav-telemetry .support-trigger span { display: none; }
+}
+
+@media (max-width: 420px) {
+  .brand-title { max-inline-size: 7em; white-space: normal; }
+  .nav-telemetry { flex-wrap: wrap; justify-content: end; }
+}
+
+@media (max-height: 600px) {
+  #project-support { font-size: 0.875rem; line-height: 1.4; }
+  #project-support section { margin-block: 10px; }
+}

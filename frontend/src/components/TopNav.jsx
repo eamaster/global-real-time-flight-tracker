@@ -1,3 +1,4 @@
+import { SupportButton } from './ProjectSupport';
 import { useState, useRef, useEffect, useMemo } from 'react';
 import {
     SearchIcon,
@@ -355,6 +356,7 @@ const TopNav = ({
                     >
                         <RefreshIcon size={15} spinning={isRefreshing} />
                     </button>
+                    <SupportButton />
                 </div>
             </div>
         </header>
