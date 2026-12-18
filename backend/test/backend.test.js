@@ -890,3 +890,53 @@ test('Worker paces fallback requests across separate viewports during primary th
     assert.equal(starts.length, 2);
     assert.ok(starts[1] - starts[0] >= ADSB_FI_INTERVAL_MS - 2);
 });
+
+test('independent Workers share burst, refill, byte budget and provider cooldown', async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const { createFeedBudget } = require('../lib/feedBudget');
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(require('node:fs').readFileSync(require.resolve('../migrations/0001_feed_budget.sql'), 'utf8'));
+    const db = { prepare(sql) {
+        const stmt = sqlite.prepare(sql);
+        return { bind(...values) {
+            const params = Object.fromEntries(values.map((v, i) => ['?' + (i + 1), v]));
+            return { first: () => stmt.get(params), run: () => stmt.run(params) };
+        } };
+    } };
+    const clients = Array.from({ length: 10 }, () => createFeedBudget(db));
+    const results = await Promise.all(clients.map(c => c.reserve(0)));
+    assert.equal(results.filter(Boolean).length, 4);
+    assert.equal(await clients[0].reserve(100_000), true);
+    await clients[0].record(0, 600_000, 100_000);
+    assert.equal(await clients[1].reserve(699_999), false);
+    assert.equal(await clients[2].reserve(700_000), true);
+    await clients[2].record(900_000_000, 0, 700_000);
+    assert.equal(await clients[3].reserve(800_000), false);
+    assert.equal(await clients[3].reserve(86_400_000), true);
+    sqlite.close();
+});
+
+test('key is scoped to official API, metered on lookup and never spent on diagnostics', async () => {
+    const calls = [];
+    const records = [];
+    const service = createFlightService({
+        adsbApiKey: 'fixture',
+        feedBudget: { reserve: async () => true, record: (...args) => records.push(args) },
+        fetchImpl: async (url, init) => {
+            calls.push([url, init]);
+            return Response.json({ ac: [] });
+        },
+    });
+    await service.getDiagnostics();
+    assert.equal(calls.length, 0);
+    await service.searchFlights('THY');
+    await service.getFlightInfo('aabbcc');
+    const official = calls.filter(([url]) => url.startsWith('https://api.adsb.lol/'));
+    assert.ok(official.length >= 2);
+    assert.equal(records.length, official.length);
+    for (const [url, init] of calls) {
+        const trusted = new URL(url).hostname === 'api.adsb.lol';
+        assert.equal(init.headers['x-api-key'], trusted ? 'fixture' : undefined);
+        if (trusted) assert.equal(init.redirect, 'error');
+    }
+});

@@ -40,3 +40,8 @@ binding = "AI"
 name = "FLIGHT_AI_LIMITER"
 namespace_id = "592713"
 simple = { limit = 3, period = 60 }
+
+[[d1_databases]]
+binding = "FEED_BUDGET"
+database_name = "global-flight-tracker-quota"
+database_id = "639e6281-6fed-4d1d-bade-59aedb448804"

@@ -1,3 +1,4 @@
+import budgetModule from './lib/feedBudget.js';
 import configModule from './lib/config.js';
 import flightServiceModule from './lib/flightService.js';
 import analysisModule from './lib/flightAnalysis.js';
@@ -13,6 +14,7 @@ function getConfigured(env) {
             service: flightServiceModule.createFlightService({
                 ...configModule.readConfig(env, { worker: true }),
                 edgeCache: cache,
+                feedBudget: budgetModule.createFeedBudget(env.FEED_BUDGET),
                 kvStore: env.FLIGHT_CACHE ?? null,
             }),
             analyze: analysisModule.createFlightAnalysis(env),
