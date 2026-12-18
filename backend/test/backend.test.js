@@ -904,8 +904,13 @@ test('independent Workers share burst, refill, byte budget and provider cooldown
         } };
     } };
     const clients = Array.from({ length: 10 }, () => createFeedBudget(db));
+    assert.equal(await clients[0].reserve(0, false), true);
+    assert.equal(await clients[1].reserve(0, false), true);
+    assert.equal(await clients[2].reserve(0, false), false);
+    assert.equal(clients[2].retryAt(), 0);
     const results = await Promise.all(clients.map(c => c.reserve(0)));
-    assert.equal(results.filter(Boolean).length, 4);
+    assert.equal(results.filter(Boolean).length, 2);
+    assert.ok(clients[3].retryAt() > 90_000);
     assert.equal(await clients[0].reserve(100_000), true);
     await clients[0].record(0, 600_000, 100_000);
     assert.equal(await clients[1].reserve(699_999), false);

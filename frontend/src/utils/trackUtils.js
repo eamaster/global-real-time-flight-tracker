@@ -484,3 +484,25 @@ export function recentFlights(snapshot, bounds, nowSec = Date.now() / 1000) {
             : longitude >= lon_min || longitude <= lon_max);
     });
 }
+
+// Keep a bounded set of independent views. Never refresh observation times
+// when revisiting a region or replace a richer view with an empty outage.
+export function createViewportHistory(capacity = 6) {
+    const views = new Map();
+    return {
+        remember(key, snapshot) {
+            if (snapshot.unavailable || snapshot.isSimulated) return;
+            if (!snapshot.flights.length && (snapshot.isStale || snapshot.feedLabel === 'Partial')) return;
+            views.delete(key);
+            views.set(key, snapshot);
+            if (views.size > capacity) views.delete(views.keys().next().value);
+        },
+        lookup(bounds, nowSec = Date.now() / 1000) {
+            for (const snapshot of [...views.values()].reverse()) {
+                const flights = recentFlights(snapshot, bounds, nowSec);
+                if (flights.length) return { flights, sourceTimestampSec: snapshot.sourceTimestampSec };
+            }
+            return null;
+        },
+    };
+}
