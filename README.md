@@ -174,8 +174,14 @@ The flight response uses the same envelope for live, stale, and simulated data. 
 is displaying. `upstreamFailures` lists provider names, phases, HTTP statuses, and
 reason codes. A valid empty live response remains empty.
 
-Wide views sample up to two regions sequentially and share the aircraft limit across
-them. The header shows **Partial** for missing regions, **Live + cached** for mixed
+Wide views sample up to four regions sequentially within one time budget. Local
+views use a single circle. The service keeps the newest position for each aircraft
+and shares up to 2,400 slots across regions. These are ceilings, not estimates of
+total traffic. Provider availability, position age and geographic coverage determine
+actual counts. Set positive integer backend variables `MAX_ADSB_TILES` and
+`MAX_RETURNED_FLIGHTS` to lower the budgets on constrained deployments.
+
+The header shows **Partial** for missing regions, **Live + cached** for mixed
 samples and **Cached** when only saved observations are available. The clock shows
 the oldest sample time. Refresh continues automatically. Simulated data remains
 explicitly labelled. Zoom in for local coverage.

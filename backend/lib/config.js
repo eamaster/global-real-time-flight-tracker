@@ -8,7 +8,6 @@ const BBOX_CACHE_TTL_MS = 15_000;
 const EDGE_TILE_STALE_TTL_S = 180;            // Keep tile snapshots 3m in edge cache as cross-isolate stale fallback
 const KV_TILE_TTL_S = 3_600;                  // Keep tile snapshots 1h in Workers KV (works on *.workers.dev)
 const KV_WRITE_INTERVAL_MS = 300_000;         // Throttle KV writes to 1x/5m per tile (stays well within 1k free writes/day)
-const KV_MAX_AIRCRAFT_PER_TILE = 450;         // Keep persisted KV tile payloads compact
 const CRON_WARM_SECTORS = ['eu-west', 'eu-east', 'us-east'];
 const STALE_GRACE_TTL_MS = 90_000;            // Serve recent flights on transient 429/timeout
 const SEARCH_CACHE_TTL_MS = 15_000;
@@ -45,8 +44,13 @@ const OVERVIEW_BBOX_THRESHOLD_DEG = 80;  // Switch to global corridor overview a
 const ADSB_LOL_MAX_RADIUS_NM = 250;      // Provider maximum point radius (nm)
 const ADSB_LOL_MAX_DIST_NM = ADSB_LOL_MAX_RADIUS_NM;
 const OVERVIEW_HUB_RADIUS_NM = ADSB_LOL_MAX_RADIUS_NM;      // Corridor radius for global zoom hubs
-const MAX_ADSB_TILES = 2;                // Strict cap (<=2 subrequests) to conserve daily upstream quota & avoid 429s
-const MAX_RETURNED_FLIGHTS = 450;        // Compact response payload (~90 KB) for fast transfer on zoom changes
+// Deployment budgets may be lowered without allowing arbitrary client fan-out.
+const MAX_ADSB_TILES = 4;
+const MAX_RETURNED_FLIGHTS = 2_400;
+const boundedCount = (value, ceiling) => {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? Math.min(n, ceiling) : ceiling;
+};
 const EARTH_RADIUS_NM = 3440.065;        // Mean Earth radius in nautical miles
 
 /**
@@ -91,6 +95,8 @@ function readConfig(env = {}, { worker = false } = {}) {
         ? Number(value) : fallback;
     const base = (value, fallback) => value?.trim().replace(/\/+$/, '') || fallback;
     return {
+        maxFlights: boundedCount(env.MAX_RETURNED_FLIGHTS, MAX_RETURNED_FLIGHTS),
+        maxTiles: boundedCount(env.MAX_ADSB_TILES, MAX_ADSB_TILES),
         port: positive(env.PORT, LOCAL_PORT),
         apiBase: base(env.API_BASE, PRODUCTION_API_BASE),
         adsbBase: base(env.ADSB_API_BASE, ADSB_LOL_BASE),
@@ -143,7 +149,6 @@ module.exports = {
     EDGE_TILE_STALE_TTL_S,
     KV_TILE_TTL_S,
     KV_WRITE_INTERVAL_MS,
-    KV_MAX_AIRCRAFT_PER_TILE,
     CRON_WARM_SECTORS,
     STALE_GRACE_TTL_MS,
     SEARCH_CACHE_TTL_MS,

@@ -22,7 +22,7 @@ const {
     CIRCUIT_BREAKER_COOLDOWN_MS, ADSB_RATE_LIMIT_COOLDOWN_MS, ADSB_MAX_RETRY_AFTER_MS,
     ADSB_BLOCKED_COOLDOWN_MS, DEFAULT_ADSB_TIMEOUT_MS, ADSB_PRIMARY_ATTEMPT_RATIO,
     MAX_TILED_FETCH_BUDGET_MS, EDGE_TILE_STALE_TTL_S,
-    KV_TILE_TTL_S, KV_WRITE_INTERVAL_MS, KV_MAX_AIRCRAFT_PER_TILE,
+    KV_TILE_TTL_S, KV_WRITE_INTERVAL_MS,
     DEFAULT_DIAGNOSTICS_TIMEOUT_MS, MIN_REMAINING_BUDGET_MS,
 } = require('./config');
 
@@ -63,12 +63,12 @@ function tileEdgeCacheRequest(tileKey) {
     return new Request(`https://flight-tile-cache.internal/v1/${encodeURIComponent(tileKey)}`);
 }
 
-function compactAircraftForStorage(aircraft) {
+function compactAircraftForStorage(aircraft, limit) {
     return (Array.isArray(aircraft) ? aircraft : [])
         .filter((ac) => ac && ac.alt_baro !== 'ground' && ac.alt_baro !== 0 &&
             Number.isFinite(ac.lat ?? ac.lastPosition?.lat) &&
             Number.isFinite(ac.lon ?? ac.lastPosition?.lon))
-        .slice(0, KV_MAX_AIRCRAFT_PER_TILE);
+        .slice(0, limit);
 }
 
 function upstreamIssue(source, phase, error) {
@@ -206,8 +206,9 @@ function createFlightService(options = {}) {
     let openSkyCircuitError;
     const adsbCooldownByProvider = new Map();
 
-    const tileCache = new BoundedTtlCache(300, config.staleGraceTtlMs);
-    const bboxCache = new BoundedTtlCache(150, config.staleGraceTtlMs);
+    // Only keep a few full views in isolate memory. Edge/KV handle cross-isolate reuse.
+    const tileCache = new BoundedTtlCache(config.maxTiles * 4, config.staleGraceTtlMs);
+    const bboxCache = new BoundedTtlCache(8, config.staleGraceTtlMs);
     const infoCache = new BoundedTtlCache(800, config.staleGraceTtlMs);
     const trackCache = new BoundedTtlCache(500, config.staleGraceTtlMs);
     const searchCache = new BoundedTtlCache(200, config.staleGraceTtlMs);
@@ -435,7 +436,7 @@ function createFlightService(options = {}) {
             if ((now - lastWrite) >= KV_WRITE_INTERVAL_MS) {
                 kvWriteTimestamps.set(tileKey, now);
                 const compact = {
-                    aircraft: compactAircraftForStorage(snapshot.aircraft),
+                    aircraft: compactAircraftForStorage(snapshot.aircraft, config.maxFlights),
                     timestamp: snapshot.timestamp,
                     source: snapshot.source,
                     cachedAt: snapshot.cachedAt,
@@ -561,9 +562,8 @@ function createFlightService(options = {}) {
         return ramStale ? { snapshot: ramStale, fresh: false } : null;
     };
 
-    const fetchFlightsFromAdsbTiled = async (bbox, issues, ctx = null) => {
+    const fetchFlightsFromAdsbTiled = async (bbox, issues, plan, ctx = null) => {
         const { minLat, maxLat, minLon, maxLon } = bbox;
-        const plan = flightUtils.computeAdsbQueryTiles(minLat, maxLat, minLon, maxLon);
         const totalBudget = Math.max(adsbTimeoutMs, MAX_TILED_FETCH_BUDGET_MS);
         const tiledDeadlineAt = Date.now() + totalBudget;
         const tiles = [];
@@ -607,7 +607,7 @@ function createFlightService(options = {}) {
 
         const data = flightUtils.buildAdsbLolResponse(
             tiles, minLat, maxLat, minLon, maxLon,
-            { coverageMode: plan.mode }
+            { coverageMode: plan.mode, maxFlights: config.maxFlights }
         );
         data._meta.sourceTimestamp = Math.min(...tiles.map((tile) => tile.timestamp));
         data._meta.tilesQueried = plan.tiles.length;
@@ -617,10 +617,9 @@ function createFlightService(options = {}) {
         return flightPayload(data, primarySource, issues, tiles.some((tile) => tile.stale));
     };
 
-    const fetchFlightsFromOpenSky = async (bbox, issues) => {
+    const fetchFlightsFromOpenSky = async (bbox, issues, plan) => {
         const { minLat, maxLat, minLon, maxLon, isOverview } = bbox;
         // Sample one bounded corridor on wide views to keep response size within the Worker budget.
-        const plan = isOverview ? flightUtils.computeAdsbQueryTiles(minLat, maxLat, minLon, maxLon) : null;
         const tile = plan?.tiles.find(({ lat, lon }) => lat >= minLat && lat <= maxLat &&
             lon >= minLon && lon <= maxLon);
         const lat = tile?.lat ?? (minLat + maxLat) / 2;
@@ -650,7 +649,7 @@ function createFlightService(options = {}) {
         const now = Math.floor(Date.now() / 1000);
         const { flights } = flightUtils.processFlightStates(rawData.states ?? [], now);
         return flightPayload({
-            flights: flightUtils.dedupeAndLimitFlights(flights),
+            flights: flightUtils.dedupeAndLimitFlights(flights, config.maxFlights),
             _fallback: false,
             _message: null,
             _meta: {
@@ -674,12 +673,15 @@ function createFlightService(options = {}) {
         return coalesce(`bbox:${qKey}`, async () => {
             const issues = [];
             let staleTiles;
-            const adsb = ['adsb.lol', (box, list) => fetchFlightsFromAdsbTiled(box, list, ctx)];
+            const plan = flightUtils.computeAdsbQueryTiles(
+                bbox.minLat, bbox.maxLat, bbox.minLon, bbox.maxLon, config.maxTiles
+            );
+            const adsb = ['adsb.lol', fetchFlightsFromAdsbTiled];
             const openSky = ['opensky', fetchFlightsFromOpenSky];
             const providers = bbox.isOverview || preferAdsbPrimary ? [adsb, openSky] : [openSky, adsb];
             for (const [source, load] of providers) {
                 try {
-                    const data = await load(bbox, issues);
+                    const data = await load(bbox, issues, plan, ctx);
                     if (!data) continue;
                     if (data._stale && data._meta.tilesSucceeded === 0) {
                         staleTiles = data;

@@ -593,38 +593,42 @@ const FlightMap = ({
         }
     }, [flights, sourceTimestampSec, isMapLoaded, evaluateKinematicState, setFlightTrailOnMap, updateTelemetry]);
 
-    // Throttled 20 Hz kinematic render loop — moves symbols, and extends live trail tip
+    // Reuse marker objects between polls and let Mapbox finish each update before queuing another.
     useEffect(() => {
         if (!isMapLoaded || !map.current) return;
 
         let settledStates = null;
+        let renderedStates = null;
+        const collection = { type: 'FeatureCollection', features: [] };
         const renderTick = () => {
             if (document.visibilityState === 'hidden') return;
             const states = kinematicStatesRef.current;
-            if (states === settledStates || !states.size || !map.current?.getSource('flights')) return;
+            if (states === settledStates || !states.size) return;
+            const source = map.current?.getSource('flights');
+            if (!source || !map.current.isSourceLoaded('flights')) return;
+
+            if (states !== renderedStates) {
+                collection.features = Array.from(states.keys(), icao24 => ({
+                    type: 'Feature',
+                    properties: { icao24, rotation: 0 },
+                    geometry: { type: 'Point', coordinates: [0, 0] },
+                }));
+                renderedStates = states;
+            }
 
             let settled = true;
             const nowMs = Date.now();
-            const features = [];
+            let index = 0;
             const activeIcao = selectedFlightIcao.current;
 
             states.forEach((state, icao) => {
                 if (nowMs - state.baseEpochMs < MAX_EXTRAPOLATION_SECONDS * 1000 ||
                     nowMs - state.blendStartMs < CORRECTION_BLEND_MS) settled = false;
                 const pos = evaluateKinematicState(state, nowMs);
-                const rotation = trackToSymbolRotation(pos.track);
-
-                features.push({
-                    type: 'Feature',
-                    properties: {
-                        icao24: icao,
-                        rotation,
-                    },
-                    geometry: {
-                        type: 'Point',
-                        coordinates: [pos.longitude, pos.latitude],
-                    },
-                });
+                const marker = collection.features[index++];
+                marker.properties.rotation = trackToSymbolRotation(pos.track);
+                marker.geometry.coordinates[0] = pos.longitude;
+                marker.geometry.coordinates[1] = pos.latitude;
 
                 if (activeIcao === icao) {
                     // Smoothly extend the live trail tip up to the moving aircraft every TRAIL_HEAD_SYNC_MS
@@ -646,10 +650,7 @@ const FlightMap = ({
 
             // Publish the final frame once. A new poll replaces the state map.
             if (settled) settledStates = states;
-            map.current.getSource('flights').setData({
-                type: 'FeatureCollection',
-                features,
-            });
+            source.setData(collection);
         };
 
         renderTick();
